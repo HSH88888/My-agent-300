@@ -637,6 +637,8 @@ impl MemoryStore {
         );
         o.set("current_bytes", Json::Num(bytes as f64));
         o.set("current_memories", Json::Num(memories as f64));
+        // 요청 스키마 별칭(같은 값)
+        o.set("total_memories", Json::Num(memories as f64));
         o.set(
             "bytes_delta",
             Json::Num(bytes as f64 - self.growth.initial_bytes as f64),
@@ -665,6 +667,7 @@ impl MemoryStore {
                 h
             })
             .collect();
+        o.set("growth_history", Json::Arr(hist.clone()));
         o.set("history", Json::Arr(hist));
         o
     }
@@ -869,6 +872,9 @@ mod tests {
         assert_eq!(g.get("self_corrections").unwrap().as_i64(), Some(1));
         assert!(g.get("current_bytes").unwrap().as_i64().unwrap() > 0);
         assert!(g.get("history").unwrap().as_arr().unwrap().len() >= 2);
+        // 요청 스키마 이름도 함께 제공된다
+        assert_eq!(g.get("total_memories").unwrap().as_i64(), Some(4));
+        assert!(g.get("growth_history").unwrap().as_arr().unwrap().len() >= 2);
         let _ = fs::remove_dir_all(&d);
     }
 
