@@ -548,16 +548,63 @@ pub fn rank_sentences(text: &str, query: &str, max: usize) -> Vec<String> {
                 }
             }
             let sim = crate::memory::dice(&qb, &crate::memory::bigrams(&s.to_lowercase()));
-            // 너무 긴 문장(목록 덩어리)은 약간 감점
-            let len_pen = 1.0 / (1.0 + (s.chars().count() as f32 / 220.0));
-            (i, (hit + 3.0 * sim) * len_pen)
+            // 너무 긴 문장(목록 덩어리)은 약간 감점, 아주 짧은 메뉴/링크 줄은 크게 감점
+            let n = s.chars().count() as f32;
+            let len_pen = 1.0 / (1.0 + n / 220.0);
+            let prose = if n < 15.0 {
+                0.35
+            } else if n >= 25.0 {
+                1.5
+            } else {
+                1.0
+            };
+            (i, (hit + 3.0 * sim) * len_pen * prose)
         })
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // 본문다운 문장(15자 이상)이 하나라도 있으면 메뉴/링크 줄은 버린다
+    if scored
+        .iter()
+        .any(|(i, _)| sents[*i].chars().count() >= 15)
+    {
+        scored.retain(|(i, _)| sents[*i].chars().count() >= 15);
+    }
     scored.truncate(max);
     let mut picked: Vec<(usize, f32)> = scored.into_iter().filter(|(_, s)| *s > 0.05).collect();
     picked.sort_by_key(|(i, _)| *i);
-    picked.into_iter().map(|(i, _)| sents[i].clone()).collect()
+
+    // 같은 문장/제목 메아리(예: "부산 날씨 :: 네이버 검색")는 한 번만, 그리고 가능하면 뒤로 보낸다
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut title_echo: Vec<String> = Vec::new();
+    for (i, _) in picked {
+        let s = sents[i].clone();
+        let key: String = s
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        if s.ends_with("네이버 검색") || s.ends_with(":: 네이버") {
+            title_echo.push(s);
+        } else {
+            out.push(s);
+        }
+    }
+    if out.is_empty() {
+        out = title_echo;
+    }
+    out.into_iter().take(max).collect()
+}
+
+/// 네이버가 자동 요청을 차단했을 때의 안내 페이지인지.
+pub fn looks_blocked(text: &str) -> bool {
+    let t = text;
+    (t.contains("이용이 제한") || t.contains("비정상적인 접근") || t.contains("접근이 차단"))
+        && (t.contains("검색") || t.contains("보안"))
 }
 
 pub struct Learned {
@@ -582,9 +629,18 @@ pub fn learn_from_html(
         }
     };
     let text = extract_text(html);
+    if looks_blocked(&text) {
+        return Err(Error::Http(
+            "네이버가 이 네트워크의 자동 검색을 차단했습니다(보안 절차 페이지). \
+             휴대폰 네트워크나 다른 회선에서 시도하거나, 검색 결과 HTML을 직접 넘겨 주세요."
+                .into(),
+        ));
+    }
     let facts = rank_sentences(&text, query, max_facts.max(1));
     if facts.is_empty() {
-        return Err(Error::Format("no extractable facts in html".into()));
+        return Err(Error::Format(
+            "페이지에서 사실을 추출하지 못했습니다(자바스크립트로만 렌더링되는 페이지일 수 있어요)".into(),
+        ));
     }
     let summary = facts.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
     let mut tags: Vec<String> = Vec::new();
@@ -692,6 +748,29 @@ mod tests {
         let t = extract_text(SAMPLE);
         let top = rank_sentences(&t, "내일 비 우산", 2);
         assert!(top.iter().any(|s| s.contains("비가 올 예정")), "{top:?}");
+    }
+
+    #[test]
+    fn blocked_page_is_reported_not_stored() {
+        let blocked = "<html><head><title>부산 날씨 :: 네이버 검색</title></head><body>            검색 서비스 이용이 제한되었습니다. 프로그램을 이용한 자동 검색을 방지하고자             보안 절차를 거치도록 하고 있습니다.</body></html>";
+        let t = extract_text(blocked);
+        assert!(looks_blocked(&t), "{t}");
+        let d = std::env::temp_dir().join(format!("rma-blocked-{}", now_unix()));
+        let _ = fs::remove_dir_all(&d);
+        let mut st = MemoryStore::open(&d).unwrap();
+        let e = learn_from_html(&mut st, "부산 날씨", "https://x", blocked, 4);
+        assert!(e.is_err());
+        assert_eq!(st.len(), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn duplicate_sentences_collapse() {
+        let html = "<html><title>t</title><body>            <p>업비트 지정가 수수료는 0.139% 입니다.</p>            <p>업비트 지정가 수수료는 0.139% 입니다.</p>            <p>업비트 거래소는 초당 요청 제한이 있습니다.</p></body></html>";
+        let t = extract_text(html);
+        let facts = rank_sentences(&t, "업비트 수수료", 5);
+        assert!(facts.len() <= 2, "{facts:?}");
+        assert!(facts[0].contains("0.139"), "{facts:?}");
     }
 
     #[test]

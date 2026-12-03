@@ -25,7 +25,7 @@
 ```bash
 # 빌드 & 테스트 (외부 크레이트 0개, 오프라인 빌드 가능)
 cd rust-agent
-cargo test                 # 52개 테스트
+cargo test                 # 54개 테스트
 cargo build --release      # agent-cli + librma300.{so,a}
 
 # 모델 변환 (약 282MB .rma300 생성, torch/safetensors 불필요 — numpy 만 사용)
@@ -141,6 +141,16 @@ python3 scripts/convert_qwen_to_rma.py --synthetic rust-agent/tests/fixtures/tin
 rust-agent/target/release/agent-cli learn ./data "업비트 수수료"
 rust-agent/target/release/agent-cli learn-html ./data "업비트 수수료" page.html --url https://…
 ```
+
+추출 파이프라인은 ① script/style/주석 제거 → ② 태그를 공백/줄바꿈으로 → ③ 엔티티 디코드 →
+④ 문장 분리 → ⑤ 질의 관련도(토큰 겹침 + 바이그램 Dice)·문장 길이로 순위 → ⑥ 중복 제거 순입니다.
+메뉴/링크 줄(15자 미만)은 본문 문장이 있으면 버립니다.
+
+> 네이버는 자동 요청을 보안 절차 페이지로 막는 경우가 있습니다(특히 데이터센터 IP).
+> 이때 엔진은 그 페이지를 학습하지 않고 `네이버가 이 네트워크의 자동 검색을 차단했습니다…` 오류를 돌려줍니다.
+> 휴대폰 회선(앱 사용 시)이나 다른 회선에서는 정상 동작하며, 막히면 검색 결과 HTML 을 직접 넘기면 됩니다.
+> 실제 검증: 위키백과 문서를 `learn-html` 로 학습해 본문 문장 5개가 기억에 저장되고,
+> 같은 주제 질의에서 `[기억]` 블록이 프롬프트에 주입되는 것을 확인했습니다.
 
 ---
 
@@ -294,7 +304,7 @@ rma_agent_free(a);
 
 | 항목 | 결과 |
 |------|------|
-| `cargo test` | **52개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/변환기↔엔진 로짓 교차검증) |
+| `cargo test` | **54개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/변환기↔엔진 로짓 교차검증) |
 | `./gradlew testDebugUnitTest` | **25개 통과** (의도 라우팅, 성장 포맷, JSON, 네이버 URL/문자셋, 엔진 폴백) |
 | `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.8MB**, `lib/arm64-v8a/librma_agent.so` 포함 |
 | 실제 모델 변환 | Qwen2.5-0.5B-Instruct 988MB bf16 → **281.9MB** `.rma300` (67초) |
