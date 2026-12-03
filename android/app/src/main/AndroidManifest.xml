@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 폰 정보 스냅샷(설치 앱 목록)을 사용자가 요청할 때만 수집 -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <!-- 다른 앱(자동매매/주식 앱 등)이 이 앱에 질의할 때 필요한 평문 권한 -->
+    <permission
+        android:name="com.hsh.myagent300.permission.BRIDGE"
+        android:protectionLevel="normal" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 외부 앱 연동 진입점: 권한을 가진 앱만 호출 가능 -->
+        <activity
+            android:name=".BridgeActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:permission="com.hsh.myagent300.permission.BRIDGE"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog">
+            <intent-filter>
+                <action android:name="com.hsh.myagent300.ACTION_ASK" />
+                <action android:name="com.hsh.myagent300.ACTION_LEARN" />
+                <action android:name="com.hsh.myagent300.ACTION_GROWTH" />
+                <action android:name="com.hsh.myagent300.ACTION_STOCK" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

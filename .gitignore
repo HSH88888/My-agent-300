@@ -1,0 +1,23 @@
+# 모델 파일(282MB, GitHub 100MB 제한 회피) — 변환 스크립트로 생성
+models/*.rma300
+models/src/
+*.rma300
+*.safetensors
+*.safetensors.part*
+
+# Rust
+rust-agent/target/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+captures/
+
+# 기타
+*.log
+*.part
+.DS_Store

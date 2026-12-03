@@ -1,0 +1,780 @@
+package com.hsh.myagent300;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.text.method.ScrollingMovementMethod;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 마이 에이전트 300 — 로컬 대화 / 성장 대시보드 / 기억 / 설정.
+ *
+ * <p>모든 추론·기억 저장은 순수 러스트 엔진(JNI)이 하고, 이 액티비티는 화면과
+ * 네이버 HTML 수집(안드로이드 HttpURLConnection)만 담당한다. 모델이 없으면 기억·규칙 모드로 동작한다.
+ */
+public class MainActivity extends Activity {
+
+    private static final int REQ_PICK_MODEL = 1001;
+    private static final int C_BG = Color.parseColor("#101418");
+    private static final int C_CARD = Color.parseColor("#1B2229");
+    private static final int C_ME = Color.parseColor("#2D4A6B");
+    private static final int C_AI = Color.parseColor("#263238");
+    private static final int C_ACCENT = Color.parseColor("#4FC3F7");
+    private static final int C_DIM = Color.parseColor("#9AA5AD");
+
+    private AgentEngine engine;
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private TextView status;
+    private LinearLayout chatList;
+    private ScrollView chatScroll;
+    private EditText input;
+    private TextView growthDash;
+    private TextView growthTimeline;
+    private TextView memoryText;
+    private TextView modelStatus;
+    private TextView engineInfo;
+    private LinearLayout tabBar;
+    private View[] tabs = new View[4];
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        engine = EngineHolder.get(this);
+        setContentView(buildRoot());
+        showTab(0);
+        loadChatHistory();
+        refreshStatusAsync();
+        refreshGrowthAsync();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        io.shutdownNow();
+        // 엔진은 프로세스 공용(EngineHolder)이므로 여기서 닫지 않는다.
+    }
+
+    // ------------------------------------------------------------ UI 구성
+
+    private View buildRoot() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(C_BG);
+        root.setFitsSystemWindows(true);
+
+        TextView title = new TextView(this);
+        title.setText("🦀 마이 에이전트 300");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(dp(16), dp(14), dp(16), dp(2));
+        root.addView(title);
+
+        status = new TextView(this);
+        status.setTextColor(C_DIM);
+        status.setTextSize(11);
+        status.setPadding(dp(16), 0, dp(16), dp(8));
+        status.setText("엔진 준비 중…");
+        root.addView(status);
+
+        tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding(dp(8), 0, dp(8), dp(6));
+        String[] names = {"대화", "성장", "기억", "설정"};
+        for (int i = 0; i < names.length; i++) {
+            Button b = new Button(this);
+            b.setText(names[i]);
+            b.setTextSize(13);
+            b.setAllCaps(false);
+            final int idx = i;
+            b.setOnClickListener(v -> showTab(idx));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(2), 0, dp(2), 0);
+            tabBar.addView(b, lp);
+            tabs[i] = b;
+        }
+        root.addView(tabBar);
+
+        FrameLayout content = new FrameLayout(this);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(content, clp);
+
+        View chat = buildChat();
+        View growth = buildGrowth();
+        View memory = buildMemory();
+        View settings = buildSettings();
+        content.addView(chat);
+        content.addView(growth);
+        content.addView(memory);
+        content.addView(settings);
+        tabs[0].setTag(chat);
+        tabs[1].setTag(growth);
+        tabs[2].setTag(memory);
+        tabs[3].setTag(settings);
+        return root;
+    }
+
+    private void showTab(int idx) {
+        for (int i = 0; i < tabs.length; i++) {
+            View v = (View) tabs[i].getTag();
+            if (v != null) {
+                v.setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            }
+            tabs[i].setAlpha(i == idx ? 1f : 0.6f);
+        }
+        if (idx == 1) {
+            refreshGrowthAsync();
+        } else if (idx == 2) {
+            refreshMemoryAsync();
+        }
+    }
+
+    private View buildChat() {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+
+        chatScroll = new ScrollView(this);
+        chatList = new LinearLayout(this);
+        chatList.setOrientation(LinearLayout.VERTICAL);
+        chatList.setPadding(dp(10), dp(4), dp(10), dp(8));
+        chatScroll.addView(chatList);
+        v.addView(chatScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(8), dp(4), dp(8), dp(10));
+
+        input = new EditText(this);
+        input.setHint("예: 네이버에서 부산 날씨 검색해서 기억해 둬");
+        input.setTextColor(Color.WHITE);
+        input.setHintTextColor(C_DIM);
+        input.setTextSize(14);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setMaxLines(4);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(input, ilp);
+
+        Button send = new Button(this);
+        send.setText("전송");
+        send.setAllCaps(false);
+        send.setOnClickListener(x -> {
+            String t = input.getText().toString().trim();
+            if (!t.isEmpty()) {
+                input.setText("");
+                send(t);
+            }
+        });
+        row.addView(send);
+        v.addView(row);
+        return v;
+    }
+
+    private View buildGrowth() {
+        ScrollView sc = new ScrollView(this);
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setPadding(dp(14), dp(6), dp(14), dp(16));
+
+        TextView head = new TextView(this);
+        head.setText("성장 대시보드");
+        head.setTextColor(Color.WHITE);
+        head.setTextSize(16);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        v.addView(head);
+
+        growthDash = card();
+        growthDash.setText("불러오는 중…");
+        v.addView(growthDash);
+
+        Button facts = new Button(this);
+        facts.setText("📱 폰 정보 갱신해서 저장");
+        facts.setAllCaps(false);
+        facts.setOnClickListener(x -> saveDeviceFacts());
+        v.addView(facts);
+
+        TextView th = new TextView(this);
+        th.setText("성장 타임라인");
+        th.setTextColor(C_ACCENT);
+        th.setTextSize(13);
+        th.setPadding(0, dp(12), 0, dp(4));
+        v.addView(th);
+
+        growthTimeline = card();
+        growthTimeline.setText("—");
+        v.addView(growthTimeline);
+
+        TextView note = new TextView(this);
+        note.setText("기억은 모두 이 기기 안(knowledge.jsonl)에만 저장됩니다. "
+                + "인터넷이 없어도 검색·답변에 쓰입니다.");
+        note.setTextColor(C_DIM);
+        note.setTextSize(11);
+        note.setPadding(0, dp(10), 0, 0);
+        v.addView(note);
+
+        sc.addView(v);
+        return sc;
+    }
+
+    private View buildMemory() {
+        ScrollView sc = new ScrollView(this);
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setPadding(dp(14), dp(6), dp(14), dp(16));
+
+        TextView head = new TextView(this);
+        head.setText("기억 (오프라인 지식)");
+        head.setTextColor(Color.WHITE);
+        head.setTextSize(16);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        v.addView(head);
+
+        memoryText = card();
+        memoryText.setText("불러오는 중…");
+        v.addView(memoryText);
+
+        Button reload = new Button(this);
+        reload.setText("새로고침");
+        reload.setAllCaps(false);
+        reload.setOnClickListener(x -> refreshMemoryAsync());
+        v.addView(reload);
+
+        TextView ch = new TextView(this);
+        ch.setText("교정 (자기 개선)");
+        ch.setTextColor(C_ACCENT);
+        ch.setTextSize(13);
+        ch.setPadding(0, dp(12), 0, dp(4));
+        v.addView(ch);
+
+        EditText orig = new EditText(this);
+        orig.setHint("원래 답/표현");
+        orig.setTextColor(Color.WHITE);
+        orig.setHintTextColor(C_DIM);
+        v.addView(orig);
+
+        EditText corr = new EditText(this);
+        corr.setHint("이렇게 이해해 주세요");
+        corr.setTextColor(Color.WHITE);
+        corr.setHintTextColor(C_DIM);
+        v.addView(corr);
+
+        Button fb = new Button(this);
+        fb.setText("교정 저장");
+        fb.setAllCaps(false);
+        fb.setOnClickListener(x -> {
+            String o = orig.getText().toString().trim();
+            String c = corr.getText().toString().trim();
+            if (o.isEmpty() || c.isEmpty()) {
+                Toast.makeText(this, "두 칸을 모두 채워 주세요", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            io.execute(() -> {
+                String js = engine.feedback(o, c);
+                ui.post(() -> {
+                    Toast.makeText(this, js != null && js.contains("\"ok\":true")
+                            ? "교정을 기억했어요" : "교정 저장 실패", Toast.LENGTH_SHORT).show();
+                    orig.setText("");
+                    corr.setText("");
+                    refreshGrowthAsync();
+                });
+            });
+        });
+        v.addView(fb);
+
+        TextView del = new TextView(this);
+        del.setText("삭제는 대화창에 \"기억에서 <id> 지워줘\" 라고 입력하세요.");
+        del.setTextColor(C_DIM);
+        del.setTextSize(11);
+        del.setPadding(0, dp(8), 0, 0);
+        v.addView(del);
+
+        sc.addView(v);
+        return sc;
+    }
+
+    private View buildSettings() {
+        ScrollView sc = new ScrollView(this);
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        v.setPadding(dp(14), dp(6), dp(14), dp(16));
+
+        TextView head = new TextView(this);
+        head.setText("설정");
+        head.setTextColor(Color.WHITE);
+        head.setTextSize(16);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        v.addView(head);
+
+        modelStatus = card();
+        modelStatus.setText("모델 확인 중…");
+        v.addView(modelStatus);
+
+        Button pick = new Button(this);
+        pick.setText("📂 기기에서 .rma300 선택");
+        pick.setAllCaps(false);
+        pick.setOnClickListener(x -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            try {
+                startActivityForResult(i, REQ_PICK_MODEL);
+            } catch (Throwable t) {
+                Toast.makeText(this, "파일 선택기를 열 수 없어요", Toast.LENGTH_SHORT).show();
+            }
+        });
+        v.addView(pick);
+
+        final EditText url = new EditText(this);
+        url.setHint("모델 URL (예: https://…/model.rma300)");
+        url.setTextColor(Color.WHITE);
+        url.setHintTextColor(C_DIM);
+        url.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        v.addView(url);
+
+        Button dl = new Button(this);
+        dl.setText("⬇ URL에서 내려받기");
+        dl.setAllCaps(false);
+        dl.setOnClickListener(x -> downloadModel(url.getText().toString().trim()));
+        v.addView(dl);
+
+        Button reload = new Button(this);
+        reload.setText("현재 모델 다시 읽기");
+        reload.setAllCaps(false);
+        reload.setOnClickListener(x -> loadActiveModel());
+        v.addView(reload);
+
+        TextView bh = new TextView(this);
+        bh.setText("외부 앱 연동");
+        bh.setTextColor(C_ACCENT);
+        bh.setTextSize(13);
+        bh.setPadding(0, dp(14), 0, dp(2));
+        v.addView(bh);
+
+        Switch sw = new Switch(this);
+        sw.setText("다른 앱의 요청 허용 (Auto-trading / Stock 등)");
+        sw.setTextColor(Color.WHITE);
+        sw.setChecked(Prefs.bridgeEnabled(this));
+        sw.setOnCheckedChangeListener((b, checked) -> Prefs.setBridgeEnabled(this, checked));
+        v.addView(sw);
+
+        TextView bridgeHow = card();
+        bridgeHow.setTextSize(11);
+        bridgeHow.setText("연동 방법 (다른 앱 → 이 앱)\n"
+                + "1) 권한 선언: <uses-permission android:name=\"com.hsh.myagent300.permission.BRIDGE\"/>\n"
+                + "2) 요청:\n"
+                + "   Intent i = new Intent(\"com.hsh.myagent300.ACTION_ASK\");\n"
+                + "   i.setClassName(\"com.hsh.myagent300\", \"com.hsh.myagent300.BridgeActivity\");\n"
+                + "   i.putExtra(\"query\", \"삼성전자 판단해줘\");\n"
+                + "   startActivityForResult(i, 1);   // 결과 extra \"result\" (JSON)\n"
+                + "3) 지원 액션: ACTION_ASK / ACTION_LEARN / ACTION_GROWTH / ACTION_STOCK\n"
+                + "4) 주의: 이 앱의 확인 대화상자에서 허용해야 실제로 처리됩니다. "
+                + "민감한 정보(계좌·보유 수량)는 보내지 마세요.");
+        v.addView(bridgeHow);
+
+        engineInfo = card();
+        engineInfo.setTextSize(11);
+        engineInfo.setText("엔진 정보 확인 중…");
+        v.addView(engineInfo);
+
+        sc.addView(v);
+        return sc;
+    }
+
+    private TextView card() {
+        TextView t = new TextView(this);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(13);
+        t.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(C_CARD);
+        gd.setCornerRadius(dp(10));
+        t.setBackground(gd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, dp(6));
+        t.setLayoutParams(lp);
+        t.setMovementMethod(new ScrollingMovementMethod());
+        return t;
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    // ------------------------------------------------------------ 동작
+
+    private void send(String text) {
+        addBubble(text, true);
+        status.setText("생각 중… (기기에서는 토큰당 1초 안팎 걸릴 수 있어요)");
+        IntentRouter.Route route = IntentRouter.route(text);
+        io.execute(() -> {
+            String reply;
+            try {
+                if (!engine.isOpen()) {
+                    reply = OfflineAgent.reply(text, engine.growth());
+                } else if (route.isLearn()) {
+                    reply = learnViaNaver(route.query, text);
+                } else if (route.kind == IntentRouter.Kind.STOCK) {
+                    reply = stockReply(IntentRouter.stockJsonFromText(text));
+                } else {
+                    reply = replyText(engine.chat(text));
+                }
+            } catch (Throwable t) {
+                reply = "처리 중 문제가 생겼어요: " + t;
+            }
+            final String r = reply;
+            ui.post(() -> {
+                addBubble(r, false);
+                refreshStatusAsync();
+                refreshGrowthAsync();
+            });
+        });
+    }
+
+    /** 네이버 검색 → HTML → 러스트 엔진 학습·영구 저장 */
+    private String learnViaNaver(String query, String originalText) {
+        if (query == null || query.isEmpty()) {
+            return "무엇을 검색해서 기억할까요? 예: \"네이버에서 부산 날씨 검색해서 기억해 둬\"";
+        }
+        String url = NaverClient.searchUrl(query);
+        try {
+            String html = NaverClient.fetch(url);
+            String js = engine.learnHtml(query, url, html);
+            String reply = replyText(js);
+            if (reply == null || reply.contains("\"ok\":false") || reply.startsWith("{")) {
+                return "가져온 페이지에서 사실을 추출하지 못했어요.";
+            }
+            return reply;
+        } catch (Exception e) {
+            String fallback = replyText(engine.chat(originalText));
+            return "네이버에서 가져오지 못했어요 (" + e.getMessage() + ").\n"
+                    + (fallback == null ? OfflineAgent.reply(originalText, engine.growth()) : fallback);
+        }
+    }
+
+    private String stockReply(String ctxJson) {
+        String js = engine.stockJudge(ctxJson);
+        if (js == null) {
+            return "엔진이 열려 있지 않아 판단할 수 없어요.";
+        }
+        Map<String, Object> m = JsonUtil.parseObject(js);
+        String text = JsonUtil.str(m, "text", "");
+        return text.isEmpty() ? js : text;
+    }
+
+    /** 엔진 JSON 에서 사용자에게 보여 줄 문자열만 뽑는다. */
+    static String replyText(String json) {
+        if (json == null) {
+            return null;
+        }
+        if (!json.trim().startsWith("{")) {
+            return json;
+        }
+        Map<String, Object> m = JsonUtil.parseObject(json);
+        String reply = JsonUtil.str(m, "reply", "");
+        if (!reply.isEmpty()) {
+            return reply;
+        }
+        String text = JsonUtil.str(m, "text", "");
+        if (!text.isEmpty()) {
+            return text;
+        }
+        if (!JsonUtil.bool(m, "ok", true)) {
+            return "오류: " + JsonUtil.str(m, "error", "알 수 없음");
+        }
+        return json;
+    }
+
+    private void addBubble(String text, boolean me) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(14);
+        t.setPadding(dp(12), dp(9), dp(12), dp(9));
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(me ? C_ME : C_AI);
+        gd.setCornerRadius(dp(12));
+        t.setBackground(gd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = me ? Gravity.END : Gravity.START;
+        lp.setMargins(me ? dp(48) : 0, dp(3), me ? 0 : dp(48), dp(3));
+        chatList.addView(t, lp);
+        appendChatLine((me ? "나" : "AI") + "\t" + text.replace('\n', ' '));
+        ui.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private File chatFile() {
+        return new File(getFilesDir(), "chat.log");
+    }
+
+    private void appendChatLine(String line) {
+        try (FileOutputStream os = new FileOutputStream(chatFile(), true)) {
+            os.write((System.currentTimeMillis() / 1000 + "\t" + line + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+            // 로그 저장 실패는 대화 기능에 영향 없음
+        }
+    }
+
+    private void loadChatHistory() {
+        File f = chatFile();
+        if (!f.isFile()) {
+            addBubble("안녕하세요! 로컬 비서 마이 에이전트 300이에요.\n"
+                    + "\"네이버에서 부산 날씨 검색해서 기억해 둬\" 처럼 말해 보세요.\n"
+                    + "성장 탭에서 얼마나 자랐는지 볼 수 있어요.", false);
+            return;
+        }
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            java.util.List<String> lines = new java.util.ArrayList<>();
+            String l;
+            while ((l = r.readLine()) != null) {
+                lines.add(l);
+            }
+            int from = Math.max(0, lines.size() - 20);
+            for (int i = from; i < lines.size(); i++) {
+                String[] parts = lines.get(i).split("\t", 3);
+                if (parts.length >= 3) {
+                    addBubbleSilent(parts[2], "나".equals(parts[1]));
+                }
+            }
+        } catch (Throwable ignored) {
+            // 기록을 못 읽으면 새 대화로 시작
+        }
+    }
+
+    private void addBubbleSilent(String text, boolean me) {
+        TextView t = new TextView(this);
+        t.setText(text.replace('\n', ' '));
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(14);
+        t.setPadding(dp(12), dp(9), dp(12), dp(9));
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(me ? C_ME : C_AI);
+        gd.setCornerRadius(dp(12));
+        t.setBackground(gd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = me ? Gravity.END : Gravity.START;
+        lp.setMargins(me ? dp(48) : 0, dp(3), me ? 0 : dp(48), dp(3));
+        chatList.addView(t, lp);
+    }
+
+    private void refreshStatusAsync() {
+        io.execute(() -> {
+            String g = engine.growth();
+            Map<String, Object> m = JsonUtil.parseObject(g == null ? Prefs.lastGrowth(this) : g);
+            if (g != null) {
+                Prefs.setLastGrowth(this, g);
+            }
+            long mem = JsonUtil.num(m, "current_memories", 0);
+            String model = ModelStore.activePath(this);
+            String modelLine = model.isEmpty() ? "모델 없음(기억 모드)"
+                    : "모델 " + new File(model).getName() + " · " + ModelStore.humanSize(new File(model).length());
+            String s = modelLine + " · 기억 " + mem + "건 · 엔진 " + AgentEngine.version();
+            ui.post(() -> {
+                status.setText(s);
+                updateModelCard();
+            });
+        });
+    }
+
+    private void refreshGrowthAsync() {
+        io.execute(() -> {
+            String g = engine.growth();
+            Map<String, Object> m = JsonUtil.parseObject(g == null ? Prefs.lastGrowth(this) : g);
+            if (g != null) {
+                Prefs.setLastGrowth(this, g);
+            }
+            final String dash = GrowthFormatter.dashboard(m);
+            final String tl = GrowthFormatter.timeline(m, 8);
+            ui.post(() -> {
+                growthDash.setText(dash);
+                growthTimeline.setText(tl);
+            });
+        });
+    }
+
+    private void refreshMemoryAsync() {
+        io.execute(() -> {
+            String js = engine.memoryList(30);
+            final String text;
+            if (js == null) {
+                text = "엔진이 열려 있지 않아 기억 목록을 읽을 수 없어요.";
+            } else {
+                Map<String, Object> m = JsonUtil.parseObject(js);
+                List<Map<String, Object>> items = JsonUtil.list(m, "items");
+                StringBuilder sb = new StringBuilder();
+                sb.append("총 ").append(JsonUtil.num(m, "count", 0)).append("건\n\n");
+                if (items.isEmpty()) {
+                    sb.append("아직 기억이 없어요.\n\"네이버에서 OO 검색해서 기억해 둬\"로 학습시킬 수 있어요.");
+                }
+                for (Map<String, Object> e : items) {
+                    String kind = JsonUtil.str(e, "kind", "");
+                    String title = JsonUtil.str(e, "title", "");
+                    String summary = JsonUtil.str(e, "summary", "");
+                    String id = JsonUtil.str(e, "id", "");
+                    sb.append("· [").append(kind).append("] ");
+                    sb.append(title.isEmpty() ? JsonUtil.str(e, "query", "") : title);
+                    sb.append('\n');
+                    if (!summary.isEmpty()) {
+                        sb.append("   ").append(summary).append('\n');
+                    }
+                    sb.append("   id ").append(id).append('\n');
+                }
+                text = sb.toString();
+            }
+            ui.post(() -> memoryText.setText(text));
+        });
+    }
+
+    private void updateModelCard() {
+        if (modelStatus == null) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        String path = ModelStore.activePath(this);
+        if (path.isEmpty()) {
+            sb.append("연결된 모델이 없어요.\n");
+            sb.append("· .rma300 파일을 골라 오거나 URL로 받아 연결하세요.\n");
+            sb.append("· 모델 없이도 기억·규칙 기반 대화가 됩니다.\n");
+        } else {
+            File f = new File(path);
+            sb.append("사용 중: ").append(f.getName()).append(" (")
+                    .append(ModelStore.humanSize(f.length())).append(")\n");
+            sb.append("경로: ").append(path).append('\n');
+        }
+        List<File> all = ModelStore.list(this);
+        if (all.size() > 1) {
+            sb.append("\n저장된 모델 ").append(all.size()).append("개\n");
+            for (File f : all) {
+                sb.append("· ").append(f.getName()).append(" (")
+                        .append(ModelStore.humanSize(f.length())).append(")\n");
+            }
+        }
+        modelStatus.setText(sb.toString());
+        if (engineInfo != null) {
+            engineInfo.setText("엔진: 순수 러스트 rma300 " + AgentEngine.version() + "\n"
+                    + "네이티브 사용 가능: " + AgentEngine.isNativeAvailable()
+                    + (AgentEngine.isNativeAvailable() ? "" : "\n(" + AgentEngine.loadError() + ")")
+                    + "\nABI: arm64-v8a · 저장소: " + new File(getFilesDir(), "agent").getAbsolutePath());
+        }
+    }
+
+    private void loadActiveModel() {
+        String path = ModelStore.activePath(this);
+        if (path.isEmpty()) {
+            Toast.makeText(this, "먼저 모델 파일을 연결하세요", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        io.execute(() -> {
+            int rc = engine.loadModel(path);
+            ui.post(() -> {
+                Toast.makeText(this, rc == 0 ? "모델을 읽었어요" : "모델을 읽지 못했어요 (" + rc + ")",
+                        Toast.LENGTH_SHORT).show();
+                refreshStatusAsync();
+                updateModelCard();
+            });
+        });
+    }
+
+    private void saveDeviceFacts() {
+        io.execute(() -> {
+            String json = DeviceFacts.collectJson(this);
+            String js = engine.deviceFacts(json);
+            ui.post(() -> {
+                boolean ok = js != null && js.contains("\"ok\":true");
+                Toast.makeText(this, ok ? "폰 정보를 저장했어요" : "저장 실패(엔진 미연결)",
+                        Toast.LENGTH_SHORT).show();
+                refreshGrowthAsync();
+            });
+        });
+    }
+
+    private void downloadModel(String url) {
+        if (url.isEmpty()) {
+            Toast.makeText(this, "URL을 입력하세요", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "내려받기 시작…", Toast.LENGTH_SHORT).show();
+        io.execute(() -> {
+            try {
+                File f = ModelStore.download(this, url, (done, total) -> {
+                    if (total > 0 && done % (8 * 1024 * 1024) < 64 * 1024) {
+                        int pct = (int) (done * 100 / total);
+                        ui.post(() -> status.setText("모델 내려받는 중 " + pct + "%"));
+                    }
+                });
+                int rc = EngineHolder.loadModel(this, f.getAbsolutePath());
+                ui.post(() -> {
+                    Toast.makeText(this, rc == 0 ? "모델 연결 완료" : "다운로드했지만 로드 실패",
+                            Toast.LENGTH_SHORT).show();
+                    refreshStatusAsync();
+                    updateModelCard();
+                });
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this, "다운로드 실패: " + e.getMessage(),
+                        Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_MODEL && resultCode == RESULT_OK && data != null) {
+            Uri uri = data.getData();
+            if (uri == null) {
+                return;
+            }
+            Toast.makeText(this, "모델을 복사하는 중…", Toast.LENGTH_SHORT).show();
+            io.execute(() -> {
+                try {
+                    File f = ModelStore.importUri(this, uri);
+                    int rc = EngineHolder.loadModel(this, f.getAbsolutePath());
+                    ui.post(() -> {
+                        Toast.makeText(this, rc == 0 ? "모델 연결 완료: " + f.getName()
+                                : "복사했지만 로드 실패", Toast.LENGTH_SHORT).show();
+                        refreshStatusAsync();
+                        updateModelCard();
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> Toast.makeText(this, "가져오기 실패: " + e.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                }
+            });
+        }
+    }
+}

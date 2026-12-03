@@ -1,0 +1,156 @@
+package com.hsh.myagent300;
+
+/**
+ * 순수 러스트 엔진(rma300)의 JNI 바인딩.
+ *
+ * <p>엔진은 arm64-v8a {@code librma_agent.so} 로 들어 있고, 모든 호출은 UTF-8 JSON 문자열을
+ * 돌려준다. 네이티브 라이브러리가 없는 환경(예: JVM 단위 테스트)에서는 {@link #isNativeAvailable()}
+ * 이 false 이고 호출은 null 을 돌려주므로, 상위 UI 는 규칙 기반 대화로 대체한다.
+ */
+public final class AgentEngine {
+
+    private static final boolean LOADED;
+    private static final String LOAD_ERROR;
+
+    static {
+        boolean ok = false;
+        String err = "";
+        try {
+            System.loadLibrary("rma_agent");
+            ok = true;
+        } catch (Throwable t) {
+            err = t.toString();
+        }
+        LOADED = ok;
+        LOAD_ERROR = err;
+    }
+
+    private long handle;
+
+    public static boolean isNativeAvailable() {
+        return LOADED;
+    }
+
+    public static String loadError() {
+        return LOAD_ERROR;
+    }
+
+    /** 엔진 버전. 네이티브가 없으면 "offline-java". */
+    public static String version() {
+        if (!LOADED) {
+            return "offline-java";
+        }
+        try {
+            return nativeVersion();
+        } catch (Throwable t) {
+            return "offline-java";
+        }
+    }
+
+    /** 저장소 디렉터리를 열어 엔진 인스턴스를 만든다. */
+    public synchronized boolean open(String dir) {
+        if (!LOADED) {
+            return false;
+        }
+        close();
+        handle = nativeOpen(dir);
+        return handle != 0;
+    }
+
+    public synchronized boolean isOpen() {
+        return handle != 0;
+    }
+
+    public synchronized void close() {
+        if (handle != 0 && LOADED) {
+            try {
+                nativeClose(handle);
+            } catch (Throwable ignored) {
+                // 이미 닫혔거나 네이티브 오류 — 상태만 초기화
+            }
+            handle = 0;
+        }
+    }
+
+    /** 대화 → {"ok":true,"reply":"...","used_model":false,...} (없으면 null) */
+    public synchronized String chat(String message) {
+        if (handle == 0) {
+            return null;
+        }
+        return nativeChat(handle, message);
+    }
+
+    /** JSON 도구 호출 (tools.rs 디스패처) */
+    public synchronized String dispatch(String json) {
+        if (handle == 0) {
+            return null;
+        }
+        return nativeDispatch(handle, json);
+    }
+
+    /** 이미 받아 온 HTML 을 학습(안드로이드 HttpURLConnection 경로) */
+    public synchronized String learnHtml(String query, String url, String html) {
+        if (handle == 0) {
+            return null;
+        }
+        return nativeLearnHtml(handle, query, url, html);
+    }
+
+    public synchronized String growth() {
+        return handle == 0 ? null : nativeGrowth(handle);
+    }
+
+    public synchronized String memoryList(int limit) {
+        return handle == 0 ? null : nativeMemoryList(handle, limit);
+    }
+
+    public synchronized String memoryForget(String id) {
+        return handle == 0 ? null : nativeMemoryForget(handle, id);
+    }
+
+    public synchronized String feedback(String original, String correction) {
+        return handle == 0 ? null : nativeFeedback(handle, original, correction);
+    }
+
+    public synchronized String deviceFacts(String factsJson) {
+        return handle == 0 ? null : nativeDeviceFacts(handle, factsJson);
+    }
+
+    /** 다른 앱(주식/업비트 자동매매 등)에서 넘긴 컨텍스트로 BUY/HOLD/SELL 판단 */
+    public synchronized String stockJudge(String ctxJson) {
+        return handle == 0 ? null : nativeStockJudge(handle, ctxJson);
+    }
+
+    /** 0 = 성공 */
+    public synchronized int loadModel(String path) {
+        return handle == 0 ? -1 : nativeLoadModel(handle, path);
+    }
+
+    // ------------------------------------------------------------ native
+
+    private static native String nativeVersion();
+
+    private static native long nativeOpen(String dir);
+
+    private static native void nativeClose(long handle);
+
+    private static native String nativeChat(long handle, String message);
+
+    private static native String nativeDispatch(long handle, String json);
+
+    private static native String nativeLearnHtml(long handle, String query, String url, String html);
+
+    private static native String nativeGrowth(long handle);
+
+    private static native String nativeMemoryList(long handle, int limit);
+
+    private static native String nativeMemoryForget(long handle, String id);
+
+    private static native String nativeFeedback(long handle, String original, String correction);
+
+    private static native String nativeDeviceFacts(long handle, String factsJson);
+
+    private static native String nativeStockJudge(long handle, String ctxJson);
+
+    private static native int nativeLoadModel(long handle, String path);
+}
