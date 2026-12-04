@@ -398,6 +398,7 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
    - `v1.0.4` 릴리스의 `.part01`~`.part14`(1.5B) 를 순서대로 받아 하나로 합치고,
      SHA-256(`e61f90fb…216b2121`)·크기(`872,627,916`바이트)·`RMA300` 헤더를 확인한 뒤 자동으로 연결합니다.
    - `0.5B (경량)` 은 `v1.0.0` 릴리스의 5조각(281,927,107바이트, `53a670d3…64bac11`)을 받습니다.
+   - 이미 받아 둔 뇌가 있으면 다시 받지 않고 **바로 전환**합니다(`activateExistingBrain`).
    - 진행률은 `2/14 조각 받는 중 · 88.0MB / 832.0MB (10%)` 처럼 표시되고, 실패·취소 시 받은 조각은 남겨
      다시 누르면 이어받습니다(HTTP Range). 합치기까지 끝나면 조각 파일은 정리됩니다.
 2. **기기 저장소에서 선택**: 설정 → `📂 기기에서 .rma300 선택` → 앱 `files/models/` 로 복사 후 로드
@@ -479,7 +480,7 @@ rma_string_free(r);
 | `cargo test` | **107개 통과** (96 lib + 5 e2e + 6 스트리밍/병렬) — 포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성 + **새 샘플러 기본값·반복 패널티 창** + **지식 질문 라우팅·대화 초기화** + **뇌 프리셋(1.5B/0.5B)** + **조각(mmap) 로드 로짓 동일성** + 프로필 이름/규칙 학습·LoRA 어댑터 |
 | `./gradlew testDebugUnitTest` | **49개 통과** (의도 라우팅·검색어 파싱·**지식 질문 라우팅**, 성장 포맷·어댑터 표시, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
 | `./gradlew assembleDebug` | 성공 (versionCode 5 / 1.0.4) |
-| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,756,941바이트**(versionCode 5 / 1.0.4), `apksigner verify --verbose` **v2 서명 통과**(CN=Hwang Sehwan), `lib/arm64-v8a/librma_agent.so`(1,062,320바이트) 포함 |
+| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,756,941바이트**(versionCode 5 / 1.0.4, dex 에 `새 대화`·`activateExistingBrain` 포함 확인), `apksigner verify --verbose` **v2 서명 통과**(CN=Hwang Sehwan), `lib/arm64-v8a/librma_agent.so`(1,062,320바이트) 포함 |
 | 실제 모델 변환 (1.5B) | Qwen2.5-1.5B-Instruct 3,087MB bf16 → **872,627,916바이트** `.rma300` 14조각 (24.6초, 합계 SHA-256 `e61f90fb…216b2121`) |
 | 실제 모델 변환 (0.5B) | Qwen2.5-0.5B-Instruct 988MB bf16 → **281,927,107바이트** `.rma300` 5조각 |
 | 실제 모델 추론 (1.5B, 2코어) | 조각 14개를 합치지 않고(mmap 가상 연속) 바로 추론 — ChatML `안녕` → `안녕하세요! 어떻게 도와드릴까요?` (16토큰 28초), `미라클이라는 단어의 뜻을 아냐?` → 48토큰 47.7초에 한국어 문장 생성 |

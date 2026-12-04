@@ -1035,6 +1035,16 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "아직 받는 중이에요", Toast.LENGTH_SHORT).show();
             return;
         }
+        // 이미 받아 둔 뇌가 있으면 872MB 를 다시 받지 않고 바로 전환한다.
+        String want = expectedBrainName(input);
+        if (!want.isEmpty()) {
+            for (File f : ModelStore.list(this)) {
+                if (f.getName().equals(want)) {
+                    activateExistingBrain(f);
+                    return;
+                }
+            }
+        }
         if (!AgentEngine.isNativeAvailable()) {
             Toast.makeText(this, "러스트 엔진(.so)을 불러오지 못해 다운로드를 시작할 수 없어요",
                     Toast.LENGTH_LONG).show();
@@ -1066,6 +1076,41 @@ public class MainActivity extends Activity {
                 ui.post(() -> failBrainFetch(job, message));
             }
         }));
+    }
+
+    /** 프리셋 입력("1.5b"/"0.5b") → 이미 받아 둔 합친 파일 이름. 기타 URL 입력이면 "". */
+    private static String expectedBrainName(String input) {
+        if (input == null) {
+            return "";
+        }
+        String k = input.trim().toLowerCase();
+        if (k.equals("0.5b") || k.equals("경량") || k.equals("light") || k.equals("0.5")) {
+            return "qwen2.5-0.5b-instruct-q4.rma300";
+        }
+        if (k.isEmpty() || k.equals("1.5b") || k.equals("15b") || k.equals("1.5")
+                || k.equals("고성능") || k.equals("기본") || k.equals("default")) {
+            return "qwen2.5-1.5b-instruct-q4.rma300";
+        }
+        return "";
+    }
+
+    /** 이미 받은 뇌 파일을 활성 모델로 바꿔 연결한다(다운로드 없이 전환). */
+    private void activateExistingBrain(File f) {
+        Prefs.setModelPath(this, f.getAbsolutePath());
+        dlStatus.setText("이미 받은 " + f.getName() + " (" + ModelStore.humanSize(f.length())
+                + ") 로 전환하는 중…");
+        io.execute(() -> {
+            int rc = EngineHolder.loadModel(this, f.getAbsolutePath());
+            ui.post(() -> {
+                dlStatus.setText(rc == 0
+                        ? "전환 완료 · " + f.getName() + " (" + ModelStore.humanSize(f.length()) + ")"
+                        : "파일은 있지만 로드에 실패했어요 (" + rc + ")");
+                Toast.makeText(this, rc == 0 ? "뇌를 바꿨어요: " + f.getName() : "모델 로드 실패",
+                        Toast.LENGTH_SHORT).show();
+                refreshStatusAsync();
+                updateModelCard();
+            });
+        });
     }
 
     private void finishBrainFetch(BrainFetcher job, String finishJson) {

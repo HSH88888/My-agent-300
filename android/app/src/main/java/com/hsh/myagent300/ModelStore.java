@@ -21,7 +21,8 @@ import java.util.List;
  */
 public final class ModelStore {
 
-    public static final long MAX_MODEL_BYTES = 500L * 1024 * 1024;
+    /** 모델 파일 상한 — 1.5B Q4(872MB)도 복사·저장할 수 있게 2GB(러스트 brain::MAX_BRAIN_BYTES 와 같다). */
+    public static final long MAX_MODEL_BYTES = 2L * 1024 * 1024 * 1024;
 
     private ModelStore() {
     }
@@ -144,7 +145,7 @@ public final class ModelStore {
         while ((n = in.read(buf)) > 0) {
             total += n;
             if (total > MAX_MODEL_BYTES) {
-                throw new IOException("모델 파일이 너무 큽니다(500MB 초과)");
+                throw new IOException("모델 파일이 너무 큽니다(2GB 초과)");
             }
             os.write(buf, 0, n);
         }
