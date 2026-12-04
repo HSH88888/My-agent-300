@@ -115,6 +115,18 @@ public final class AgentEngine {
         return nativeLearnHtml(handle, query, url, html);
     }
 
+    /**
+     * 대화 이력만 비운다(영구 기억·프로필은 그대로). `[새 대화]` 버튼이 쓴다.
+     *
+     * @return {"ok":true,"cleared":N} 또는 null(엔진 미연결)
+     */
+    public synchronized String resetHistory() {
+        if (handle == 0) {
+            return null;
+        }
+        return nativeResetHistory(handle);
+    }
+
     public synchronized String growth() {
         return handle == 0 ? null : nativeGrowth(handle);
     }
@@ -192,6 +204,8 @@ public final class AgentEngine {
     private static native String nativeDispatch(long handle, String json);
 
     private static native String nativeLearnHtml(long handle, String query, String url, String html);
+
+    private static native String nativeResetHistory(long handle);
 
     private static native String nativeGrowth(long handle);
 

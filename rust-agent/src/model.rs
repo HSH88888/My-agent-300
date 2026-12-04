@@ -169,7 +169,58 @@ pub struct Model {
     pub tensors: HashMap<String, TensorRef>,
     pub dtype_default: u8,
     buf: Vec<u8>,
+    /// 조각 파일들을 가상 주소에서 이어 붙여 읽는 경우의 매핑(`load_parts`).
+    map: Option<Map>,
 }
+
+/// 조각 파일 여러 개를 **가상 주소에서 연속**이 되게 매핑한 영역.
+///
+/// 파일 하나 크기를 제한하는 환경(예: 512MB)에서도 합친 `.rma300` 을 만들지 않고
+/// 추론할 수 있다. 실제 메모리는 접근한 페이지만큼(페이지 캐시) 쓰고, 커널이 필요하면
+/// 회수하므로 모델 크기가 RAM 보다 커도 동작한다.
+#[cfg(unix)]
+struct Map {
+    addr: usize,
+    len: usize,
+}
+
+#[cfg(unix)]
+impl Map {
+    fn slice(&self) -> &[u8] {
+        // 매핑은 읽기 전용이며 Model 이 사는 동안 유지된다.
+        unsafe { std::slice::from_raw_parts(self.addr as *const u8, self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Map {
+    fn drop(&mut self) {
+        unsafe {
+            munmap(self.addr as *mut u8, self.len);
+        }
+    }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+#[cfg(unix)]
+const PROT_NONE: i32 = 0;
+#[cfg(unix)]
+const PROT_READ: i32 = 1;
+#[cfg(unix)]
+const MAP_SHARED: i32 = 0x01;
+#[cfg(unix)]
+const MAP_PRIVATE: i32 = 0x02;
+#[cfg(unix)]
+const MAP_FIXED: i32 = 0x10;
+#[cfg(unix)]
+const MAP_ANONYMOUS: i32 = 0x20;
+#[cfg(unix)]
+const MAP_NORESERVE: i32 = 0x4000;
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -219,8 +270,98 @@ impl Model {
         Model::from_bytes(buf)
     }
 
+    /// 조각 파일들(`.part01`, `.part02`, …)을 한 파일처럼 읽어 모델을 만든다.
+    /// 병합 파일을 만들 수 없거나(크기 상한) 메모리에 다 올리기 어려울 때 쓴다.
+    #[cfg(unix)]
+    pub fn load_parts<P: AsRef<std::path::Path>>(paths: &[P]) -> Result<Model> {
+        use std::os::unix::io::AsRawFd;
+        if paths.is_empty() {
+            return Err(Error::Missing("no model parts".into()));
+        }
+        let mut sizes = Vec::with_capacity(paths.len());
+        for p in paths {
+            let len = std::fs::metadata(p.as_ref())?.len() as usize;
+            if len == 0 {
+                return Err(Error::Format(format!("empty part: {}", p.as_ref().display())));
+            }
+            sizes.push(len);
+        }
+        let total: usize = sizes.iter().sum();
+        // 1) 주소 공간만 예약한다(실제 메모리는 쓰지 않는다).
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                total,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if base as isize == -1 || base.is_null() {
+            return Err(Error::Io(std::io::Error::other("mmap reserve failed")));
+        }
+        // 2) 조각을 예약한 주소에 차례로 고정해 가상 주소에서 이어 붙인다.
+        let mut off = 0usize;
+        for (p, len) in paths.iter().zip(sizes.iter()) {
+            let f = std::fs::File::open(p.as_ref())?;
+            let at = unsafe { base.add(off) };
+            let got = unsafe {
+                mmap(
+                    at,
+                    *len,
+                    PROT_READ,
+                    MAP_SHARED | MAP_FIXED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if got as isize == -1 || got.is_null() {
+                unsafe {
+                    munmap(base, total);
+                }
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "mmap part failed: {}",
+                    p.as_ref().display()
+                ))));
+            }
+            off += *len;
+        }
+        let map = Map {
+            addr: base as usize,
+            len: total,
+        };
+        let (cfg, tok, tensors, dtype_default) = Self::parse_meta(map.slice())?;
+        Ok(Model {
+            cfg,
+            tok,
+            tensors,
+            dtype_default,
+            buf: Vec::new(),
+            map: Some(map),
+        })
+    }
+
+    /// 매핑이 없으면 에러(다른 플랫폼).
+    #[cfg(not(unix))]
+    pub fn load_parts<P: AsRef<std::path::Path>>(_paths: &[P]) -> Result<Model> {
+        Err(Error::Unsupported("load_parts (unix only)".into()))
+    }
+
     pub fn from_bytes(buf: Vec<u8>) -> Result<Model> {
-        let mut r = Reader { b: &buf, i: 0 };
+        let (cfg, tok, tensors, dtype_default) = Self::parse_meta(&buf)?;
+        Ok(Model {
+            cfg,
+            tok,
+            tensors,
+            dtype_default,
+            buf,
+            map: None,
+        })
+    }
+
+    fn parse_meta(bytes: &[u8]) -> Result<(Config, Tokenizer, HashMap<String, TensorRef>, u8)> {
+        let mut r = Reader { b: bytes, i: 0 };
         let magic = r.bytes(8)?;
         if magic != MAGIC {
             return Err(Error::Format("magic mismatch (not .rma300)".into()));
@@ -351,13 +492,7 @@ impl Model {
             );
         }
 
-        Ok(Model {
-            cfg,
-            tok,
-            tensors,
-            dtype_default,
-            buf,
-        })
+        Ok((cfg, tok, tensors, dtype_default))
     }
 
     pub fn t(&self, name: &str) -> Result<&TensorRef> {
@@ -366,12 +501,20 @@ impl Model {
             .ok_or_else(|| Error::Missing(name.to_string()))
     }
 
+    /// 모델 파일 전체 바이트(단일 파일이면 소유 버퍼, 조각이면 매핑).
+    pub fn bytes(&self) -> &[u8] {
+        match &self.map {
+            Some(m) => m.slice(),
+            None => &self.buf,
+        }
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
 
     pub fn data(&self, t: &TensorRef) -> &[u8] {
-        &self.buf[t.off..t.off + t.len]
+        &self.bytes()[t.off..t.off + t.len]
     }
 
     /// 2D 가중치 행 하나의 바이트 슬라이스.
@@ -381,7 +524,7 @@ impl Model {
         if (r + 1) * rb > t.len {
             return Err(Error::Format(format!("row {r} out of range for {name}")));
         }
-        Ok(&self.buf[t.off + r * rb..t.off + (r + 1) * rb])
+        Ok(&self.bytes()[t.off + r * rb..t.off + (r + 1) * rb])
     }
 
     /// y = W·x (W: [rows, cols]) — 행 단위 역양자화 내적.
@@ -418,12 +561,12 @@ impl Model {
         let base = t.off;
         let n = nthreads.clamp(1, MAX_THREADS).min(rows);
         if n <= 1 {
-            matvec_rows(&self.buf, dtype, base, rb, x, &mut out[..rows]);
+            matvec_rows(self.bytes(), dtype, base, rb, x, &mut out[..rows]);
             return Ok(());
         }
         let chunk = rows.div_ceil(n);
         // 행 구간을 상주 워커 풀에 맡긴다(호출마다 스레드를 만들지 않는다).
-        run_rows_pooled(&self.buf, dtype, base, rb, x, &mut out[..rows], chunk)
+        run_rows_pooled(self.bytes(), dtype, base, rb, x, &mut out[..rows], chunk)
     }
 
     /// 1D 벡터 텐서를 f32로 (bias, norm weight). 없으면 에러.
@@ -462,7 +605,7 @@ impl Model {
         }
         let cols = t.dims[1].min(out.len());
         let rb = t.row_bytes();
-        let raw = &self.buf[t.off + row * rb..t.off + (row + 1) * rb];
+        let raw = &self.bytes()[t.off + row * rb..t.off + (row + 1) * rb];
         quant::dequant_row(t.dtype, raw, cols, out);
         Ok(())
     }
@@ -1012,6 +1155,46 @@ mod tests {
         assert!(p.starts_with("<|im_start|>system\nS<|im_end|>\n"));
         assert!(p.ends_with("<|im_start|>assistant\n"));
         assert!(p.contains("<|im_start|>user\n질문<|im_end|>\n"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_parts_matches_single_file() {
+        // 픽스처를 텐서 경계와 무관한 지점(파일 크기의 1/3)에서둘로 잘라
+        // 가상 주소 연속 매핑이 단일 파일과 같은 바이트를 보는지 확인한다.
+        let raw = std::fs::read("tests/fixtures/tiny.rma300").expect("fixture");
+        let dir = std::env::temp_dir().join(format!(
+            "rma-parts-{}-{}",
+            crate::now_unix(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // mmap 은 페이지 단위 주소에만 고정할 수 있으므로, 조각 경계는 4KB 배수여야 한다.
+        let cut = (raw.len() / 3 / 4096).max(1) * 4096;
+        assert!(cut < raw.len());
+        let a = dir.join("tiny.rma300.part01");
+        let b = dir.join("tiny.rma300.part02");
+        std::fs::write(&a, &raw[..cut]).unwrap();
+        std::fs::write(&b, &raw[cut..]).unwrap();
+
+        let single = Model::load("tests/fixtures/tiny.rma300").unwrap();
+        let parts = Model::load_parts(&[a.to_str().unwrap(), b.to_str().unwrap()]).unwrap();
+        assert_eq!(parts.cfg.n_layers, single.cfg.n_layers);
+        assert_eq!(parts.cfg.vocab_size, single.cfg.vocab_size);
+        assert_eq!(parts.bytes(), single.bytes(), "매핑된 바이트가 원본과 다름");
+
+        let ids = single.tok.encode("the hi");
+        let mut s1 = Session::new(&single, single.cfg.max_seq);
+        let mut s2 = Session::new(&parts, parts.cfg.max_seq);
+        let mut l1 = Vec::new();
+        let mut l2 = Vec::new();
+        for &t in &ids {
+            l1 = s1.forward(t).unwrap();
+            l2 = s2.forward(t).unwrap();
+        }
+        assert_eq!(l1, l2, "조각 로드 로짓이 단일 파일과 다름");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

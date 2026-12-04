@@ -1,17 +1,18 @@
 # 🦀 My-agent-300
 
 **외부 GGUF 런타임(llama.cpp 등)도, 외부 크레이트도 없이** 순수 러스트(`std` only, 의존성 0개)로
-0.5B급 오픈 모델을 돌리는 온디바이스 에이전트입니다.
+0.5B~1.5B급 오픈 모델을 돌리는 온디바이스 에이전트입니다.
 
 - `rust-agent/` — `.rma300` 포맷 로더 + Decoder-only 트랜스포머(RoPE / RMSNorm / GQA / KV-Cache /
   SwiGLU / INT4·INT8·FP32) + 바이트레벨 BPE + 샘플러 + 영구 기억/자기개선 + 네이버 학습 +
   도구 디스패처 + 주식 판단 서포트 + C ABI/JNI
-- `scripts/convert_qwen_to_rma.py` — `Qwen/Qwen2.5-0.5B-Instruct` → `.rma300`(INT4, **282MB**)
+- `scripts/convert_qwen_to_rma.py` — `Qwen/Qwen2.5-1.5B-Instruct` → `.rma300`(INT4, **872MB**, 14조각) /
+  `Qwen/Qwen2.5-0.5B-Instruct` → `.rma300`(INT4, **282MB**, 5조각)
 - `android/` — arm64-v8a JNI `.so` 를 붙인 최소 안드로이드 앱(대화 / 성장 대시보드 / 기억 / 설정,
   외부 앱 연동 브리지). APK **1.9MB** (모델 파일은 APK 에 넣지 않음)
 
 ```
-사용자 ──▶ Android 앱 ──(JNI)──▶ 순수 러스트 엔진 ──▶ .rma300 (Q4, 282MB)
+사용자 ──▶ Android 앱 ──(JNI)──▶ 순수 러스트 엔진 ──▶ .rma300 (Q4, 872MB = 1.5B / 282MB = 0.5B)
                 │                       │
                 │ HttpURLConnection     ├─ knowledge.jsonl (영구 기억)
                 └──▶ 네이버 검색 HTML ──▶├─ feedback.jsonl  (교정/자기개선)
@@ -349,6 +350,24 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
 - 토큰·속도는 실제 모델이 생성한 응답(`used_model:true`)에만 셉니다. 기억 모드의 한 조각 응답을 `1토큰 · 0.0 tok/s` 로 표시하던 오해를 없앴습니다.
 - 메타 줄을 `chat.log` 에 함께 저장해, 앱을 다시 열어 대화 기록을 복원해도 말풍선 아래에 그대로 나타납니다.
 
+### 샘플러 튜닝 · 새 대화 · 지식 질문 라우팅 · 1.5B 뇌 (v1.0.4)
+
+- **샘플러 기본값**: `max_new 200` · `temperature 0.28` · `top_k 20` · `top_p 0.85` ·
+  `repetition_penalty 1.22`. 작은 모델이 두세 줄에서 끊기거나 같은 문장을 되풀이하는 문제를 줄입니다.
+  반복 패널티는 **최근 생성 48토큰**(`sampler::REP_PENALTY_WINDOW`)에만, 같은 토큰은 한 번만 적용합니다
+  (`apply_repetition_penalty` — 이전에는 프롬프트까지 훑어 시스템 문장 단어를 억제했습니다).
+- **새 대화**: 대화 화면 상단 `[새 대화]` → JNI `nativeResetHistory` → `Agent::reset_history()`.
+  러스트 대화 이력과 화면 말풍선을 비우고, 이전 기록은 `chat.log.old` 로 옮겨 둡니다. 영구 기억·프로필은 그대로.
+- **지식 질문 자동 검색**: "OO 뜻이 뭐야" · "OO가 뭐야" · "OO 누구야" · "OO 알려줘" 류는
+  `Intent::Knowledge` 로 잡아, 로컬 기억에 답이 있으면 그대로 쓰고 없으면 네이버 학습 경로로 보냅니다
+  (러스트 `tools::knowledge_query` ↔ 앱 `IntentRouter.knowledgeQuery` 같은 규칙 + 단위 테스트).
+  "너 누구야"·"이게 뭐야"·기억/주식 같은 명령은 대화로 남습니다.
+- **1.5B 뇌**: `brain.rs` 기본 뇌가 `v1.0.4` 의 `Qwen2.5-1.5B-Instruct`(14조각, 872,627,916바이트)로 바뀌었고
+  (`MAX_BRAIN_BYTES` 2GB), 설정에서 `1.5B (고성능)` / `0.5B (경량)` 을 골라 받을 수 있습니다(`brain::plan_for("1.5b"/"0.5b")`).
+- **조각 직접 추론**: `Model::load_parts()` 가 조각 파일들을 mmap 으로 **가상 주소에서 연속**으로 붙여
+  한 파일처럼 읽습니다. 파일 크기 상한이 있거나 RAM 이 모델보다 작은 환경에서도 추론·검증이 됩니다
+  (`agent-cli gen-parts`).
+
 ### 실시간 스트리밍 · 멀티코어 추론 (v1.0.2)
 "생각 중…"에서 멈춘 것처럼 보이던 문제를 두 갈래로 고쳤습니다.
 
@@ -373,16 +392,17 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
   상태줄은 `답변 생성 중… (N토큰)` → 완료 후 모델·기억 요약으로 돌아갑니다.
 - C ABI `rma_chat_stream(agent, msg, callback, user)` 도 같은 기능을 제공합니다.
 
-### 모델 파일 넣기 (APK 에 300MB 를 넣지 않습니다)
+### 모델 파일 넣기 (APK 에 모델을 넣지 않습니다)
 
-1. **원클릭(권장)**: 설정 → `🧠 Qwen2.5-0.5B 뇌 파일(269MB) 바로 받기`
-   - `v1.0.0` 릴리스의 `.part01`~`.part05` 를 순서대로 받아 하나로 합치고,
-     SHA-256(`53a670d3…64bac11`)·크기(`281,927,107`바이트)·`RMA300` 헤더를 확인한 뒤 자동으로 연결합니다.
-   - 진행률은 `2/5 조각 받는 중 · 88.0MB / 269.0MB (33%)` 처럼 표시되고, 실패·취소 시 받은 조각은 남겨
+1. **원클릭(권장)**: 설정 → `🧠 Qwen2.5-1.5B 뇌(832MB) 바로 받기`, 또는 `1.5B (고성능)` / `0.5B (경량)` 선택
+   - `v1.0.4` 릴리스의 `.part01`~`.part14`(1.5B) 를 순서대로 받아 하나로 합치고,
+     SHA-256(`e61f90fb…216b2121`)·크기(`872,627,916`바이트)·`RMA300` 헤더를 확인한 뒤 자동으로 연결합니다.
+   - `0.5B (경량)` 은 `v1.0.0` 릴리스의 5조각(281,927,107바이트, `53a670d3…64bac11`)을 받습니다.
+   - 진행률은 `2/14 조각 받는 중 · 88.0MB / 832.0MB (10%)` 처럼 표시되고, 실패·취소 시 받은 조각은 남겨
      다시 누르면 이어받습니다(HTTP Range). 합치기까지 끝나면 조각 파일은 정리됩니다.
 2. **기기 저장소에서 선택**: 설정 → `📂 기기에서 .rma300 선택` → 앱 `files/models/` 로 복사 후 로드
 3. **URL 다운로드**: 설정 → URL 입력 → `⬇ URL에서 내려받기` — 단일 `.rma300`, `.part01` 하나(404 까지 자동 확인),
-   여러 줄·쉼표로 나열한 조각 목록 모두 지원 (최대 500MB)
+   여러 줄·쉼표로 나열한 조각 목록 모두 지원 (최대 2GB)
 4. **모델이 없어도** 됩니다: 기억·규칙 기반 대화, 네이버 학습, 성장 대시보드 모두 동작합니다.
 
 다운로드 로직은 둘로 나뉩니다 — **계획·병합·SHA-256·헤더 검증·모델 연결은 순수 러스트**(`rust-agent/src/brain.rs`,
@@ -456,14 +476,15 @@ rma_string_free(r);
 
 | 항목 | 결과 |
 |------|------|
-| `cargo test` | **97개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성·스트리밍 조각·UTF-8 스트림 + NEON 레인 순서 + **프로필 이름/규칙 학습·LoRA 어댑터 학습/저장/재로드·검색어 파싱**) |
-| `./gradlew testDebugUnitTest` | **48개 통과** (의도 라우팅·검색어 파싱, 성장 포맷·어댑터 표시, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
-| `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.9MB**(1,951,573바이트, versionCode 5 / 1.0.4), `lib/arm64-v8a/librma_agent.so`(1,046,840바이트) 포함 |
-| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,677,093바이트**(versionCode 4 / 1.0.3), `apksigner verify` **v2 서명 통과**(CN=Hwang Sehwan), 벡터 아이콘 2장(배경 1,156B·전경 3,700B) + adaptive-icon 2장 포함 |
-| 실제 모델 변환 | Qwen2.5-0.5B-Instruct 988MB bf16 → **281.9MB** `.rma300` (67초) |
-| 실제 모델 추론 (PC) | 영어/한국어 ChatML 생성 정상 — 575 → **112 ms/토큰** (2코어, v1.0.2) |
-| JNI 경계 (호스트 JVM) | open/chat/learnHtml/growth/memory/stock/feedback/deviceFacts 정상 + **nativeChatStream 72조각 콜백**, 콜백이 예외를 던져도 엔진은 최종 JSON 반환 |
-| 실기기 | **미검증** — 이 환경에 adb/에뮬레이터가 없어 APK 설치·실행은 확인하지 못했습니다. arm64 `.so` ELF(machine 183)와 JNI 심볼(`nativeChatStream`) 존재는 확인. |
+| `cargo test` | **107개 통과** (96 lib + 5 e2e + 6 스트리밍/병렬) — 포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성 + **새 샘플러 기본값·반복 패널티 창** + **지식 질문 라우팅·대화 초기화** + **뇌 프리셋(1.5B/0.5B)** + **조각(mmap) 로드 로짓 동일성** + 프로필 이름/규칙 학습·LoRA 어댑터 |
+| `./gradlew testDebugUnitTest` | **49개 통과** (의도 라우팅·검색어 파싱·**지식 질문 라우팅**, 성장 포맷·어댑터 표시, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
+| `./gradlew assembleDebug` | 성공 (versionCode 5 / 1.0.4) |
+| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,756,941바이트**(versionCode 5 / 1.0.4), `apksigner verify --verbose` **v2 서명 통과**(CN=Hwang Sehwan), `lib/arm64-v8a/librma_agent.so`(1,062,320바이트) 포함 |
+| 실제 모델 변환 (1.5B) | Qwen2.5-1.5B-Instruct 3,087MB bf16 → **872,627,916바이트** `.rma300` 14조각 (24.6초, 합계 SHA-256 `e61f90fb…216b2121`) |
+| 실제 모델 변환 (0.5B) | Qwen2.5-0.5B-Instruct 988MB bf16 → **281,927,107바이트** `.rma300` 5조각 |
+| 실제 모델 추론 (1.5B, 2코어) | 조각 14개를 합치지 않고(mmap 가상 연속) 바로 추론 — ChatML `안녕` → `안녕하세요! 어떻게 도와드릴까요?` (16토큰 28초), `미라클이라는 단어의 뜻을 아냐?` → 48토큰 47.7초에 한국어 문장 생성 |
+| 실제 모델 추론 (0.5B) | 영어/한국어 ChatML 생성 정상 — 575 → **112 ms/토큰** (2코어, v1.0.2) |
+| JNI 경계 (호스트 JVM) | open/chat/learnHtml/**resetHistory**/growth/memory/stock/feedback/deviceFacts 정상 + **nativeChatStream 조각 콜백** |
 
 ### 알려진 제약
 
@@ -473,5 +494,8 @@ rma_string_free(r);
   멀티스레드·상주 워커 `matvec` 과 함께 스레드 수가 여전히 가장 큰 손잡이입니다. NEON 결과는 스칼라와
   f32 덧셈 순서만 달라 반올림 오차 수준입니다(실기기 실행 검증은 아직 없음).
 - 안드로이드 빌드는 NDK `libunwind` 가 없는 부분 설치 환경을 위해 `panic=abort` 로 링크합니다.
-- `.rma300`(282MB)은 저장소에 커밋하지 않습니다(`.gitignore`). 변환 스크립트로 직접 만드세요.
+- `.rma300`(1.5B 872MB / 0.5B 282MB)과 조각은 저장소에 커밋하지 않습니다(`.gitignore`). 변환 스크립트로 만들거나
+  릴리스(`v1.0.4` 14조각 / `v1.0.0` 5조각)에서 받으세요.
+- 8GB RAM 이하 기기에서 1.5B 는 토큰당 1초 안팎(2코어 기준)이고, 첫 응답 전 모델 로드에 수 초 걸립니다.
+  빠른 응답이 필요하면 설정에서 `0.5B (경량)` 을 고르세요.
 - 모델 라이선스는 원 모델(Qwen2.5-0.5B-Instruct, Apache-2.0)을 따릅니다.

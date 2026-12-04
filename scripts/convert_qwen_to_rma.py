@@ -79,26 +79,38 @@ def round_half_away(x: np.ndarray) -> np.ndarray:
     return np.sign(x) * np.floor(np.abs(x) + 0.5)
 
 
-def quantize_q4_row(row: np.ndarray) -> bytes:
-    """1행(길이 cols) → Q4 블록 바이트."""
-    cols = row.shape[0]
+def quantize_q4_chunk(block: np.ndarray) -> bytes:
+    """(rows, cols) f32 → Q4 블록 바이트(행 순서). `quantize_q4_row` 와 비트 단위로 같다.
+
+    행 루프를 numpy 블록 연산으로 옮겨 1.5B 급 모델도 몇 분 안에 변환한다.
+    """
+    block = np.ascontiguousarray(block, dtype=np.float32)
+    rows, cols = block.shape
     nb = (cols + BLOCK - 1) // BLOCK
-    padded = np.zeros(nb * BLOCK, dtype=np.float32)
-    padded[:cols] = row.astype(np.float32)
-    blocks = padded.reshape(nb, BLOCK)
-    max_abs = np.max(np.abs(blocks), axis=1)
+    if cols % BLOCK:
+        padded = np.zeros((rows, nb * BLOCK), dtype=np.float32)
+        padded[:, :cols] = block
+    else:
+        padded = block
+    b = padded.reshape(rows * nb, BLOCK)
+    max_abs = np.max(np.abs(b), axis=1)
     d = np.where(max_abs > 0, max_abs / 7.0, 0.0).astype(np.float32)
     inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0).astype(np.float32)
-    q = round_half_away(blocks * inv[:, None])
-    q = np.clip(q, -7, 7).astype(np.int16) + 8
-    q = q.astype(np.uint8)
-    out = bytearray()
-    for b in range(nb):
-        out += np.float16(min(float(d[b]), 65504.0)).tobytes()
-        lo = q[b, : BLOCK // 2]
-        hi = q[b, BLOCK // 2 :]
-        out += (lo | (hi << 4)).astype(np.uint8).tobytes()
-    return bytes(out)
+    q = round_half_away(b * inv[:, None])
+    q = (np.clip(q, -7, 7).astype(np.int16) + 8).astype(np.uint8)
+    lo = q[:, : BLOCK // 2]
+    hi = q[:, BLOCK // 2 :]
+    packed = (lo | (hi << 4)).astype(np.uint8)
+    dh = np.minimum(d, np.float32(65504.0)).astype(np.float16).view(np.uint8).reshape(-1, 2)
+    out = np.empty((rows * nb, Q4_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :2] = dh
+    out[:, 2:] = packed
+    return out.tobytes()
+
+
+def quantize_q4_row(row: np.ndarray) -> bytes:
+    """1행(길이 cols) → Q4 블록 바이트."""
+    return quantize_q4_chunk(np.asarray(row, dtype=np.float32).reshape(1, -1))
 
 
 def quantize_i8_row(row: np.ndarray) -> bytes:
@@ -197,6 +209,60 @@ def load_tensor(reader: "PartsReader", info: dict, base: int = 0) -> np.ndarray:
 # ------------------------------------------------------------------ rma300 쓰기
 
 
+class SplitWriter:
+    """출력 파일 크기 제한(예: 512MB)이 있는 환경에서 `.rma300` 을 조각으로 나눠 쓴다.
+
+    파일 이름은 `<base>.part01`, `.part02`, … (1부터). 조각을 이어 붙이면 원본과 같다.
+    """
+
+    def __init__(self, base: str, limit: int):
+        self.base = base
+        self.limit = int(limit)
+        self.fh = None
+        self.total = 0
+        self.cur = 0
+        self.files: list[str] = []
+
+    def _roll(self):
+        if self.fh is not None:
+            self.fh.close()
+        name = f"{self.base}.part{len(self.files) + 1:02d}"
+        self.fh = open(name, "wb")
+        self.cur = 0
+        self.files.append(name)
+
+    def write(self, b):
+        mv = memoryview(b).cast("B")
+        while len(mv):
+            if self.fh is None or self.cur >= self.limit:
+                self._roll()
+            n = min(len(mv), self.limit - self.cur)
+            self.fh.write(mv[:n])
+            self.cur += n
+            self.total += n
+            mv = mv[n:]
+        return len(b)
+
+    def tell(self) -> int:
+        return self.total
+
+    def flush(self):
+        if self.fh is not None:
+            self.fh.flush()
+
+    def close(self):
+        if self.fh is not None:
+            self.fh.close()
+            self.fh = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
 class RmaWriter:
     def __init__(self, fh, cfg: dict, vocab: list[bytes], merges: list[tuple[bytes, bytes]], dtype_default: int):
         self.fh = fh
@@ -250,8 +316,7 @@ class RmaWriter:
             n = min(rows - s0, chunk_rows)
             raw = reader.read(off + s0 * row_src, n * row_src)
             block = decode_tensor_bytes(raw, dtype).reshape(n, cols)
-            for r in range(n):
-                fh.write(quantize_q4_row(block[r]))
+            fh.write(quantize_q4_chunk(block))
 
     def add_1d_f32(self, name: str, arr: np.ndarray):
         fh = self.fh
@@ -430,7 +495,7 @@ def both_required(name: str) -> bool:
     return not name.startswith("lm_head")
 
 
-def convert_real(model_dir: str, out_path: str, log=print) -> dict:
+def convert_real(model_dir: str, out_path: str, log=print, split_bytes: int = 0) -> dict:
     cfg = read_config(model_dir)
     hidden = cfg["hidden_size"]
     heads = cfg["num_attention_heads"]
@@ -488,7 +553,8 @@ def convert_real(model_dir: str, out_path: str, log=print) -> dict:
     if missing:
         log(f"  누락 예: {missing[:6]}")
 
-    with open(out_path, "wb") as fh:
+    writer = SplitWriter(out_path, split_bytes) if split_bytes else open(out_path, "wb")
+    with writer as fh:
         w = RmaWriter(fh, rcfg, vocab, merges, DTYPE_Q4)
         w.write_header(vocab, merges, DTYPE_Q4)
         fh.write(struct.pack("<I", len(plan)))
@@ -693,6 +759,12 @@ def main():
     ap.add_argument("--model-dir", help="이미 받아 둔 모델 디렉터리")
     ap.add_argument("--out", help="출력 .rma300 경로")
     ap.add_argument("--workdir", default="models/src", help="모델 다운로드 위치")
+    ap.add_argument(
+        "--split-bytes",
+        type=int,
+        default=0,
+        help="0 이 아니면 출력을 이 크기 이하 조각(<out>.part01, .part02, …)으로 나눠 쓴다",
+    )
     ap.add_argument("--synthetic", help="초소형 테스트 픽스처 .rma300 경로 생성")
     ap.add_argument("--reference", help="합성 픽스처의 numpy 기준 로짓 JSON 경로")
     args = ap.parse_args()
@@ -712,10 +784,41 @@ def main():
         model_dir = fetch_model(args.model, os.path.join(args.workdir, args.model.split("/")[-1]))
     print(f"변환: {model_dir} → {args.out}")
     t0 = __import__("time").time()
-    cfg = convert_real(model_dir, args.out, log=print)
+    cfg = convert_real(model_dir, args.out, log=print, split_bytes=args.split_bytes)
     dt = __import__("time").time() - t0
-    size = os.path.getsize(args.out)
-    print(f"완료: {args.out} ({size/1e6:.1f}MB, {dt:.1f}s)")
+    if args.split_bytes:
+        parts = sorted(
+            os.path.join(os.path.dirname(args.out) or ".", f)
+            for f in os.listdir(os.path.dirname(args.out) or ".")
+            if f.startswith(os.path.basename(args.out) + ".part")
+        )
+        import hashlib
+        combined = hashlib.sha256()
+        total = 0
+        lines = []
+        for p in parts:
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    combined.update(chunk)
+            sz = os.path.getsize(p)
+            total += sz
+            lines.append(f"{h.hexdigest()}  {os.path.basename(p)}")
+            print(f"  {os.path.basename(p)}  {sz:,} 바이트  {h.hexdigest()}")
+        sums = os.path.join(os.path.dirname(args.out) or ".", "SHA256SUMS")
+        with open(sums, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        size = total
+        print(f"완료: {args.out}.part01…{len(parts):02d} ({size:,} 바이트, {dt:.1f}s)")
+        print(f"  합계 SHA-256: {combined.hexdigest()}")
+        print(f"  SHA256SUMS: {sums}")
+    else:
+        size = os.path.getsize(args.out)
+        print(f"완료: {args.out} ({size/1e6:.1f}MB, {dt:.1f}s)")
     print(f"  층 {cfg['n_layers']}, hidden {cfg['hidden']}, heads {cfg['n_heads']}/{cfg['n_kv_heads']}, vocab {cfg['vocab_size']}")
     print(f"  추론: ./target/release/agent-cli gen {args.out} \"안녕하세요\" --max 32")
 

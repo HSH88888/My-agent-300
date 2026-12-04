@@ -16,23 +16,34 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// 기본 뇌 파일 이름(합친 뒤 이름)
-pub const DEFAULT_BRAIN_NAME: &str = "qwen2.5-0.5b-instruct-q4.rma300";
-/// 합친 기본 뇌의 SHA-256 (v1.0.0 릴리스 `SHA256SUMS` 와 동일)
+pub const DEFAULT_BRAIN_NAME: &str = "qwen2.5-1.5b-instruct-q4.rma300";
+/// 합친 기본 뇌의 SHA-256 (v1.0.4 릴리스 `SHA256SUMS` 와 동일)
 pub const DEFAULT_BRAIN_SHA256: &str =
-    "53a670d36b613ad722002dfaa6ce67a4ab20154061f2f2a173d54d32764bac11";
-/// 합친 기본 뇌의 크기(바이트) = 5조각 합계
-pub const DEFAULT_BRAIN_SIZE: u64 = 281_927_107;
+    "e61f90fbab6ee8d7aa9e07c99446bb53ad9e8d018f3ccc924e7ffe9f216b2121";
+/// 합친 기본 뇌의 크기(바이트) = 14조각 합계
+pub const DEFAULT_BRAIN_SIZE: u64 = 872_627_916;
 /// 기본 뇌 조각 수
-pub const DEFAULT_PART_COUNT: usize = 5;
+pub const DEFAULT_PART_COUNT: usize = 14;
 /// 기본 뇌 조각들이 있는 릴리스 경로(끝에 `.partNN` 이 붙는다)
 pub const DEFAULT_PART_BASE: &str =
-    "https://github.com/HSH88888/My-agent-300/releases/download/v1.0.0/qwen2.5-0.5b-instruct-q4.rma300";
+    "https://github.com/HSH88888/My-agent-300/releases/download/v1.0.4/qwen2.5-1.5b-instruct-q4.rma300";
 /// 조각 하나의 기본 크기(마지막 조각만 다르다)
 pub const DEFAULT_PART_BYTES: u64 = 67_108_864;
 /// 마지막 조각 크기
-pub const DEFAULT_LAST_PART_BYTES: u64 = 13_491_651;
-/// 합친 모델의 상한(안전장치)
-pub const MAX_BRAIN_BYTES: u64 = 500 * 1024 * 1024;
+pub const DEFAULT_LAST_PART_BYTES: u64 = 212_684;
+/// 합친 모델의 상한(안전장치) — 1.5B Q4(~870MB)도 받을 수 있게 2GB
+pub const MAX_BRAIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 경량(0.5B) 뇌 — v1.0.0 릴리스 5조각. 설정 화면에서 골라 받을 수 있다.
+pub const LIGHT_BRAIN_NAME: &str = "qwen2.5-0.5b-instruct-q4.rma300";
+pub const LIGHT_BRAIN_SHA256: &str =
+    "53a670d36b613ad722002dfaa6ce67a4ab20154061f2f2a173d54d32764bac11";
+pub const LIGHT_BRAIN_SIZE: u64 = 281_927_107;
+pub const LIGHT_PART_COUNT: usize = 5;
+pub const LIGHT_PART_BASE: &str =
+    "https://github.com/HSH88888/My-agent-300/releases/download/v1.0.0/qwen2.5-0.5b-instruct-q4.rma300";
+pub const LIGHT_PART_BYTES: u64 = 67_108_864;
+pub const LIGHT_LAST_PART_BYTES: u64 = 13_491_651;
 /// `.part01` 하나만 줬을 때 404 를 만날 때까지 확인할 최대 조각 수
 pub const MAX_PROBE_PARTS: usize = 64;
 
@@ -309,25 +320,55 @@ impl Plan {
     }
 }
 
-/// 기본 뇌(버튼 한 번) 계획 — `v1.0.0` 5조각, SHA-256·크기 검증 포함.
+/// 기본 뇌(버튼 한 번) 계획 — `v1.0.4` 1.5B 14조각, SHA-256·크기 검증 포함.
 pub fn default_plan() -> Plan {
-    let template = format!("{DEFAULT_BRAIN_NAME}.part{{index}}.dl");
-    let parts = (1..=DEFAULT_PART_COUNT)
+    preset_plan(
+        DEFAULT_BRAIN_NAME,
+        DEFAULT_BRAIN_SHA256,
+        DEFAULT_BRAIN_SIZE,
+        DEFAULT_PART_COUNT,
+        DEFAULT_PART_BASE,
+        DEFAULT_PART_BYTES,
+        DEFAULT_LAST_PART_BYTES,
+    )
+}
+
+/// 경량 0.5B 뇌 계획 — `v1.0.0` 5조각.
+pub fn light_plan() -> Plan {
+    preset_plan(
+        LIGHT_BRAIN_NAME,
+        LIGHT_BRAIN_SHA256,
+        LIGHT_BRAIN_SIZE,
+        LIGHT_PART_COUNT,
+        LIGHT_PART_BASE,
+        LIGHT_PART_BYTES,
+        LIGHT_LAST_PART_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preset_plan(
+    name: &str,
+    sha: &str,
+    size: u64,
+    count: usize,
+    base: &str,
+    part_bytes: u64,
+    last_bytes: u64,
+) -> Plan {
+    let template = format!("{name}.part{{index}}.dl");
+    let parts = (1..=count)
         .map(|i| Part {
             index: i,
-            url: format!("{DEFAULT_PART_BASE}.part{:02}", i),
-            expected_size: if i == DEFAULT_PART_COUNT {
-                DEFAULT_LAST_PART_BYTES
-            } else {
-                DEFAULT_PART_BYTES
-            },
+            url: format!("{base}.part{i:02}"),
+            expected_size: if i == count { last_bytes } else { part_bytes },
             file: template.replace("{index}", &format!("{i:02}")),
         })
         .collect();
     Plan {
-        target: DEFAULT_BRAIN_NAME.to_string(),
-        expected_sha256: DEFAULT_BRAIN_SHA256.to_string(),
-        expected_size: DEFAULT_BRAIN_SIZE,
+        target: name.to_string(),
+        expected_sha256: sha.to_string(),
+        expected_size: size,
         parts,
         prober: None,
         part_name_template: template,
@@ -355,6 +396,13 @@ pub fn plan_for(input: &str) -> Result<Plan, String> {
     let raw = input.trim();
     if raw.is_empty() {
         return Ok(default_plan());
+    }
+    // 설정 화면의 뇌 선택(1.5B 고성능 / 0.5B 경량)도 같은 계획 경로로 처리한다.
+    let key = raw.to_lowercase().replace([' ', '_'], "");
+    match key.as_str() {
+        "1.5b" | "15b" | "1.5" | "고성능" | "default" | "기본" => return Ok(default_plan()),
+        "0.5b" | "05b" | "0.5" | "경량" | "light" => return Ok(light_plan()),
+        _ => {}
     }
     let items: Vec<String> = raw
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '|')
@@ -753,10 +801,55 @@ mod tests {
     }
 
     #[test]
-    fn default_plan_has_five_parts_and_expected_total() {
+    fn default_plan_is_1_5b_fourteen_parts() {
         let p = default_plan();
         assert!(p.is_default);
-        assert_eq!(p.parts.len(), 5);
+        assert_eq!(p.parts.len(), 14);
+        assert_eq!(p.target, "qwen2.5-1.5b-instruct-q4.rma300");
+        assert_eq!(p.expected_sha256, DEFAULT_BRAIN_SHA256);
+        assert_eq!(p.total_expected(), DEFAULT_BRAIN_SIZE);
+        assert_eq!(
+            p.parts.iter().map(|x| x.expected_size).sum::<u64>(),
+            DEFAULT_BRAIN_SIZE
+        );
+        assert!(p.parts[0].url.contains("/download/v1.0.4/"));
+        assert!(p.parts[0].url.ends_with(".part01"));
+        assert!(p.parts[13].url.ends_with(".part14"));
+        assert_eq!(p.parts[13].expected_size, DEFAULT_LAST_PART_BYTES);
+        assert_eq!(p.parts[0].file, "qwen2.5-1.5b-instruct-q4.rma300.part01.dl");
+        assert_eq!(p.part_name(3), "qwen2.5-1.5b-instruct-q4.rma300.part03.dl");
+    }
+
+    #[test]
+    fn brain_size_limit_allows_1_5b() {
+        assert!(MAX_BRAIN_BYTES >= 2 * 1024 * 1024 * 1024);
+        assert!(MAX_BRAIN_BYTES > DEFAULT_BRAIN_SIZE);
+    }
+
+    #[test]
+    fn presets_pick_15b_or_05b() {
+        for key in ["1.5b", "고성능", "15b", "1.5"] {
+            let p = plan_for(key).unwrap();
+            assert_eq!(p.target, DEFAULT_BRAIN_NAME, "{key}");
+            assert_eq!(p.expected_sha256, DEFAULT_BRAIN_SHA256);
+        }
+        for key in ["0.5b", "경량", "light", "0.5"] {
+            let p = plan_for(key).unwrap();
+            assert_eq!(p.target, LIGHT_BRAIN_NAME, "{key}");
+            assert_eq!(p.expected_sha256, LIGHT_BRAIN_SHA256);
+            assert_eq!(p.parts.len(), LIGHT_PART_COUNT);
+            assert_eq!(p.total_expected(), LIGHT_BRAIN_SIZE);
+        }
+        // 경량 뇌는 v1.0.0 5조각 릴리스를 그대로 쓴다.
+        let light = plan_for("0.5b").unwrap();
+        assert!(light.parts[0].url.contains("/download/v1.0.0/"));
+    }
+
+    #[test]
+    fn default_plan_part_files_follow_release_names() {
+        let p = default_plan();
+        assert!(p.is_default);
+        assert_eq!(p.parts.len(), DEFAULT_PART_COUNT);
         assert_eq!(p.expected_sha256, DEFAULT_BRAIN_SHA256);
         assert_eq!(p.total_expected(), DEFAULT_BRAIN_SIZE);
         assert_eq!(
@@ -765,8 +858,8 @@ mod tests {
         );
         assert!(p.parts[0].url.ends_with(".part01"));
         assert!(p.parts[4].url.ends_with(".part05"));
-        assert_eq!(p.parts[0].file, "qwen2.5-0.5b-instruct-q4.rma300.part01.dl");
-        assert_eq!(p.part_name(3), "qwen2.5-0.5b-instruct-q4.rma300.part03.dl");
+        assert_eq!(p.parts[0].file, "qwen2.5-1.5b-instruct-q4.rma300.part01.dl");
+        assert_eq!(p.part_name(3), "qwen2.5-1.5b-instruct-q4.rma300.part03.dl");
     }
 
     #[test]
@@ -938,7 +1031,7 @@ mod tests {
         assert_eq!(j.get("ok").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
             j.get("parts").and_then(|v| v.as_arr()).map(|a| a.len()),
-            Some(5)
+            Some(DEFAULT_PART_COUNT)
         );
         assert_eq!(j.get("total_expected").and_then(|v| v.as_i64()), Some(DEFAULT_BRAIN_SIZE as i64));
         let single = crate::json::Json::parse(

@@ -777,6 +777,25 @@ pub mod jni {
         })
     }
 
+    /// 대화 이력만 비운다(영구 기억은 그대로). `[새 대화]` 버튼이 쓴다.
+    /// 반환: `{"ok":true,"cleared":N,"reply":"…"}`
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeResetHistory(
+        env: JniEnv,
+        _c: JObject,
+        handle: i64,
+    ) -> JString {
+        chat_guard!(env, {
+            let Some(a) = agent(handle) else { return err("agent not open") };
+            let Ok(mut g) = a.inner.lock() else { return err("poisoned") };
+            let cleared = g.reset_history();
+            let mut o = Json::obj();
+            o.set("ok", Json::Bool(true));
+            o.set("cleared", Json::Num(cleared as f64));
+            o.dumps()
+        })
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeLearnHtml(
         env: JniEnv,

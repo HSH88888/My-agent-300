@@ -15,14 +15,41 @@ pub struct GenParams {
 impl Default for GenParams {
     fn default() -> Self {
         GenParams {
-            // 모바일 대화: 64~80 토큰이면 한 답변으로 충분하고, 답이 늦게 끝나는 느낌을 줄인다.
-            max_new: 72,
-            temperature: 0.7,
-            top_k: 40,
-            top_p: 0.9,
+            // 작은 모델은 답이 길어지면 같은 말을 되풀이하거나 문장 중간에서 끊긴다.
+            // 200토큰 + 낮은 온도 + 강한 반복 패널티가 한국어 두세 문단을 끝까지 잇는다.
+            max_new: 200,
+            temperature: 0.28,
+            top_k: 20,
+            top_p: 0.85,
             seed: 0xC0FFEE,
-            repetition_penalty: 1.08,
+            repetition_penalty: 1.22,
         }
+    }
+}
+
+/// 반복 패널티를 볼 최근 생성 토큰 수. 이보다 오래된 토큰은 다시 나와도 자연스럽다.
+pub const REP_PENALTY_WINDOW: usize = 48;
+
+/// 최근 생성 토큰들에 반복 패널티를 적용한다(로짓을 제자리에서 바꾼다).
+///
+/// 값이 양수인 로짓은 나누고, 음수인 로짓은 곱한다 — 같은 토큰이 다시 나올 확률을 낮춘다.
+/// 같은 토큰이 창 안에 여러 번 있어도 한 번만 적용한다(과도한 억제 방지).
+pub fn apply_repetition_penalty(logits: &mut [f32], recent: &[u32], penalty: f32) {
+    if !(penalty > 0.0) || (penalty - 1.0).abs() < f32::EPSILON || recent.is_empty() {
+        return;
+    }
+    let n = recent.len().min(REP_PENALTY_WINDOW);
+    let window = &recent[recent.len() - n..];
+    for (k, &t) in window.iter().enumerate() {
+        let i = t as usize;
+        if i >= logits.len() || window[..k].contains(&t) {
+            continue;
+        }
+        logits[i] = if logits[i] > 0.0 {
+            logits[i] / penalty
+        } else {
+            logits[i] * penalty
+        };
     }
 }
 
@@ -152,6 +179,41 @@ mod tests {
         for _ in 0..50 {
             assert_eq!(sample(&logits, &p, &mut rng), 0);
         }
+    }
+
+    #[test]
+    fn repetition_penalty_lowers_recent_tokens_once() {
+        let mut logits = vec![4.0f32, 2.0, -1.0, 0.5];
+        // 1번 토큰이 창 안에 두 번 있어도 한 번만 나눈다.
+        apply_repetition_penalty(&mut logits, &[1, 1, 2], 1.2);
+        assert!((logits[1] - 2.0 / 1.2).abs() < 1e-6, "{logits:?}");
+        // 음수 로짓은 곱해서 더 작게(덜 선호) 만든다.
+        assert!((logits[2] - (-1.2)).abs() < 1e-6, "{logits:?}");
+        // 창에 없는 토큰은 그대로
+        assert!((logits[0] - 4.0).abs() < 1e-6);
+        assert!((logits[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn repetition_penalty_uses_only_the_recent_window() {
+        // 창(48)보다 오래된 7번은 잊고, 창 안의 0번만 깎는다.
+        let mut logits = vec![1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let recent: Vec<u32> = std::iter::once(7)
+            .chain(std::iter::repeat(0).take(REP_PENALTY_WINDOW))
+            .collect();
+        apply_repetition_penalty(&mut logits, &recent, 2.0);
+        assert!((logits[0] - 0.5).abs() < 1e-6, "{logits:?}");
+        assert!((logits[7] - 1.0).abs() < 1e-6, "창 밖은 그대로: {logits:?}");
+    }
+
+    #[test]
+    fn defaults_are_tuned_for_small_models() {
+        let p = GenParams::default();
+        assert_eq!(p.max_new, 200);
+        assert!((p.temperature - 0.28).abs() < 1e-6);
+        assert_eq!(p.top_k, 20);
+        assert!((p.top_p - 0.85).abs() < 1e-6);
+        assert!((p.repetition_penalty - 1.22).abs() < 1e-6);
     }
 
     #[test]

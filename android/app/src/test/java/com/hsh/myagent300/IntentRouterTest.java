@@ -2,6 +2,7 @@ package com.hsh.myagent300;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -35,6 +36,23 @@ public class IntentRouterTest {
     public void plainQuestionIsChat() {
         assertEquals(IntentRouter.Kind.CHAT, IntentRouter.route("오늘 뭐 하지").kind);
         assertEquals(IntentRouter.Kind.CHAT, IntentRouter.route("기억이란 무엇인가").kind);
+    }
+
+    @Test
+    public void knowledgeQuestionsRouteToLookup() {
+        IntentRouter.Route r = IntentRouter.route("미라클이라는 단어의 뜻을 아냐?");
+        assertEquals(IntentRouter.Kind.LEARN_NAVER, r.kind);
+        assertEquals("미라클", r.query);
+        assertEquals("광합성", IntentRouter.knowledgeQuery("광합성이 뭐야?"));
+        assertEquals("세종대왕", IntentRouter.knowledgeQuery("세종대왕이 누구야"));
+        assertEquals("커피", IntentRouter.knowledgeQuery("커피 알려줘"));
+        // 자기 자신·맥락 없는 질문은 대화로 남는다
+        assertNull(IntentRouter.knowledgeQuery("너 누구야"));
+        assertNull(IntentRouter.knowledgeQuery("이게 뭐야"));
+        assertEquals(IntentRouter.Kind.CHAT, IntentRouter.route("이게 뭐야").kind);
+        // 기존 명시적 명령은 그대로
+        assertEquals(IntentRouter.Kind.LEARN_NAVER,
+                IntentRouter.route("네이버에서 부산 날씨 검색해서 기억해 둬").kind);
     }
 
     @Test

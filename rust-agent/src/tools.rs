@@ -13,6 +13,7 @@
 //! | `memory.search` | q, limit | 기억 검색 |
 //! | `memory.forget` | id | 기억 삭제 |
 //! | `feedback` | original, correction, note | 교정 기록(자기 개선) |
+//! | `reset_history` | — | 대화 이력 비우기(영구 기억은 유지) |
 //! | `growth` | — | 성장 통계 |
 //! | `device_facts` | facts(문자열/배열/객체) | 폰 정보 스냅샷 저장 |
 //! | `stock.judge` | symbol, price, ... | BUY/HOLD/SELL 판단 |
@@ -25,7 +26,7 @@ use crate::memory::{Entry, MemoryStore};
 use crate::model::{chatml_prompt, Model, Session};
 use crate::naver_learn::{self, learned_reply};
 use crate::profile::{self, AgentProfile, ProfileEvent};
-use crate::sampler::{sample, GenParams};
+use crate::sampler::{apply_repetition_penalty, sample, GenParams};
 use crate::stock_support::{self, StockContext};
 use crate::tokenizer::Utf8Stream;
 use crate::{now_unix, rng::Rng, Result};
@@ -164,6 +165,13 @@ impl Agent {
 
     // ------------------------------------------------------------- 대화
 
+    /// 대화 이력을 비운다(영구 기억은 그대로). 새 대화를 시작할 때 쓴다.
+    pub fn reset_history(&mut self) -> usize {
+        let n = self.history.len();
+        self.history.clear();
+        n
+    }
+
     pub fn chat(&mut self, user: &str) -> Result<ChatReply> {
         // 1) 대화 속 이름·규칙 가르침은 모델 유무와 상관없이 바로 프로필에 반영한다.
         if let Some(r) = self.handle_profile_event(user)? {
@@ -174,26 +182,17 @@ impl Agent {
         }
         let intent = detect_intent(user);
         match intent {
-            Intent::NaverLearn { query } => {
-                // PC: 직접 네이버에서 가져와 학습. 실패하면 안내만.
-                match naver_learn::learn_naver(&mut self.store, &query) {
-                    Ok(l) => Ok(ChatReply {
-                        text: learned_reply(&l),
-                        used_model: false,
-                        memories_used: 1,
-                        intent: "learn_naver".into(),
-                    }),
-                    Err(e) => Ok(ChatReply {
-                        text: format!(
-                            "「{query}」를 네이버에서 가져오지 못했어요 ({e}).\n\
-                             PC에서는 curl 같은 TLS 도구가 필요하고, 안드로이드 앱에서는 \
-                             HttpURLConnection으로 받아 저장합니다. 검색 결과 HTML을 주시면 바로 학습할게요."
-                        ),
-                        used_model: false,
-                        memories_used: 0,
-                        intent: "learn_naver_failed".into(),
-                    }),
-                }
+            Intent::NaverLearn { query } => self.learn_or_answer(&query, true),
+            // 단어 뜻·사실 질문: 로컬 기억에 답이 있으면 그것으로, 없으면 네이버 학습으로.
+            Intent::Knowledge { query } => self.learn_or_answer(&query, false),
+            Intent::ResetHistory => {
+                let n = self.reset_history();
+                Ok(ChatReply {
+                    text: format!("대화를 새로 시작했어요. (이전 대화 {n}줄 비움 · 기억은 그대로)"),
+                    used_model: false,
+                    memories_used: self.store.len(),
+                    intent: "reset_history".into(),
+                })
             }
             Intent::MemoryList => Ok(ChatReply {
                 text: self.memory_list_text(10),
@@ -221,6 +220,39 @@ impl Agent {
                 intent: "growth".into(),
             }),
             Intent::Chat => self.chat_plain(user),
+        }
+    }
+
+    /// 네이버 학습 경로. `explicit` 이면 사용자가 직접 시킨 검색이라 기억보다 먼저 새로 받고,
+    /// 지식 질문이면 로컬 기억에 답이 있을 때 인터넷을 쓰지 않는다.
+    fn learn_or_answer(&mut self, query: &str, explicit: bool) -> Result<ChatReply> {
+        if !explicit {
+            if let Some(a) = self.store.answer_from_memory(query) {
+                return Ok(ChatReply {
+                    text: a,
+                    used_model: false,
+                    memories_used: 1,
+                    intent: "memory_answer".into(),
+                });
+            }
+        }
+        match naver_learn::learn_naver(&mut self.store, query) {
+            Ok(l) => Ok(ChatReply {
+                text: learned_reply(&l),
+                used_model: false,
+                memories_used: 1,
+                intent: "learn_naver".into(),
+            }),
+            Err(e) => Ok(ChatReply {
+                text: format!(
+                    "「{query}」를 네이버에서 가져오지 못했어요 ({e}).\n\
+                     PC에서는 curl 같은 TLS 도구가 필요하고, 안드로이드 앱에서는 \
+                     HttpURLConnection으로 받아 저장합니다. 검색 결과 HTML을 주시면 바로 학습할게요."
+                ),
+                used_model: false,
+                memories_used: 0,
+                intent: "learn_naver_failed".into(),
+            }),
         }
     }
 
@@ -637,7 +669,9 @@ impl Agent {
                     "{{\"tool\":\"memory.forget\",\"id\":{}}}",
                     crate::json::quote(&id)
                 ),
-                Intent::Chat => format!(
+                Intent::ResetHistory => "{\"tool\":\"reset_history\"}".to_string(),
+                // 지식 질문은 chat 이 기억 → 네이버 학습 순서로 처리한다.
+                Intent::Knowledge { .. } | Intent::Chat => format!(
                     "{{\"tool\":\"chat\",\"message\":{}}}",
                     crate::json::quote(&text)
                 ),
@@ -653,6 +687,14 @@ impl Agent {
         let result: Result<Json> = match tool.as_str() {
             "status" => Ok(self.status()),
             "growth" => Ok(self.growth()),
+            "reset_history" | "history.reset" => {
+                let cleared = self.reset_history();
+                let mut o = Json::obj();
+                o.set("ok", Json::Bool(true));
+                o.set("cleared", Json::Num(cleared as f64));
+                o.set("reply", Json::Str(format!("대화를 새로 시작했어요. (이전 대화 {cleared}줄 지움 · 기억은 그대로)")));
+                Ok(o)
+            }
             "chat" => {
                 let msg = req.str_at("message").unwrap_or_default();
                 self.chat(&msg).map(|r| {
@@ -882,18 +924,8 @@ pub fn generate_streaming_with_adapter<F: FnMut(&str)>(
     // 토큰이 한글 음절 중간에서 끊겨도 글자가 깨지지 않게 완성된 UTF-8 만 내보낸다.
     let mut stream = Utf8Stream::new();
     for _ in 0..p.max_new {
-        if p.repetition_penalty != 1.0 {
-            for &t in ids.iter().chain(out.iter()).rev().take(48) {
-                let i = t as usize;
-                if i < logits.len() {
-                    logits[i] = if logits[i] > 0.0 {
-                        logits[i] / p.repetition_penalty
-                    } else {
-                        logits[i] * p.repetition_penalty
-                    };
-                }
-            }
-        }
+        // 반복 패널티는 **최근 생성 토큰**에만 건다(프롬프트 단어를 억지로 피하지 않게).
+        apply_repetition_penalty(&mut logits, &out, p.repetition_penalty);
         let tok = sample(&logits, p, &mut rng);
         if stop.contains(&tok) {
             break;
@@ -927,6 +959,9 @@ pub fn generate(model: &Model, prompt: &str, p: &GenParams, max_seq: usize) -> R
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
     NaverLearn { query: String },
+    /// 단어 뜻·사실·인물 같은 지식 질문 — 기억에 없으면 네이버 학습으로 넘긴다.
+    Knowledge { query: String },
+    ResetHistory,
     MemoryList,
     MemoryForget { id: String },
     Growth,
@@ -936,6 +971,12 @@ pub enum Intent {
 pub fn detect_intent(text: &str) -> Intent {
     let t = text.trim();
     let low = t.to_lowercase();
+    if ["새 대화", "새대화", "대화 초기화", "대화 지워", "대화 비워", "history reset"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return Intent::ResetHistory;
+    }
     let has_naver = low.contains("네이버") || low.contains("naver") || low.contains("인터넷");
     let has_search = ["검색", "찾아", "알아봐", "알아봐줘", "조사", "서치"]
         .iter()
@@ -967,7 +1008,134 @@ pub fn detect_intent(text: &str) -> Intent {
     if ["성장", "얼마나 컸", "얼마나 늘", "기억 몇", "용량"].iter().any(|k| low.contains(k)) {
         return Intent::Growth;
     }
+    // 명시적 명령이 아닌 자연어 지식 질문("OO 뜻이 뭐야", "OO 누구야", "OO 알려줘").
+    if let Some(query) = knowledge_query(t) {
+        return Intent::Knowledge { query };
+    }
     Intent::Chat
+}
+
+/// 지식 질문에서 검색어만 뽑는다. 지식 질문이 아니면 `None`.
+///
+/// 기억·검색 같은 명시적 명령과 자기 자신에 대한 질문("너 누구야")은 대화로 남긴다.
+pub fn knowledge_query(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let low = t.to_lowercase();
+    const NOT_KNOWLEDGE: &[&str] = &[
+        "검색", "찾아", "기억", "목록", "성장", "지워", "삭제", "잊어", "새 대화", "주식",
+        "판단", "용량", "매수", "매도", "학습", "저장", "알림", "예약", "일정",
+    ];
+    if NOT_KNOWLEDGE.iter().any(|k| low.contains(k)) {
+        return None;
+    }
+    // 자기 자신에 대한 질문은 지식 검색 대상이 아니다.
+    if (low.contains("너") || low.contains("당신"))
+        && (low.contains("누구") || low.contains("뭐") || low.contains("무엇"))
+    {
+        return None;
+    }
+    let is_question = [
+        "뜻", "의미", "뭐야", "뭐지", "뭐예요", "뭐에요", "무엇인가요", "무엇이야", "무슨",
+        "누구야", "누구지", "누구인가요", "누구세요", "알려줘", "알려 주세요", "알려주세요",
+        "가르쳐줘", "가르쳐 주세요", "설명해줘", "설명해 주세요",
+    ]
+    .iter()
+    .any(|k| low.contains(k));
+    if !is_question {
+        return None;
+    }
+    let q = strip_question_words(t);
+    if q.is_empty() {
+        None
+    } else {
+        Some(q)
+    }
+}
+
+fn strip_question_words(text: &str) -> String {
+    const DROP: &[&str] = &[
+        "이라는 단어의 뜻을 아냐",
+        "이라는 단어의 뜻",
+        "라는 단어의 뜻",
+        "이라는 단어",
+        "라는 단어",
+        "단어의 뜻",
+        "단어 뜻",
+        "의 뜻",
+        "뜻이 뭐야",
+        "뜻은 뭐야",
+        "뜻이 뭐지",
+        "의미가 뭐야",
+        "의미는",
+        "뜻",
+        "의미",
+        "무엇인가요",
+        "무엇이야",
+        "뭐예요",
+        "뭐에요",
+        "뭐야",
+        "뭐지",
+        "누구인가요",
+        "누구세요",
+        "누구야",
+        "누구지",
+        "알려 주세요",
+        "알려주세요",
+        "알려줘",
+        "가르쳐 주세요",
+        "가르쳐줘",
+        "설명해 주세요",
+        "설명해줘",
+        "무슨",
+        "대해서",
+        "에 대해",
+        "아냐",
+        "아세요",
+        "혹시",
+        "좀",
+    ];
+    let mut s = text.to_string();
+    for d in DROP {
+        s = s.replace(d, " ");
+    }
+    const STOP: &[&str] = &[
+        "이거", "그거", "저거", "이게", "그게", "저게", "이건", "그건", "저건", "단어", "말",
+        "것", "거", "나", "너", "당신", "정말", "진짜", "좀", "이거는", "그거는",
+    ];
+    let mut words: Vec<String> = s
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| c.is_whitespace() || "?.!,~'\"」』".contains(c))
+                .to_string()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if let Some(last) = words.last_mut() {
+        *last = trim_tail_particle(last);
+    }
+    words.retain(|w| !w.is_empty() && !STOP.contains(&w.as_str()));
+    words.join(" ")
+}
+
+/// "세종대왕이" → "세종대왕", "미라클이라는" → "미라클". 한 글자만 남으면 그대로 둔다.
+fn trim_tail_particle(word: &str) -> String {
+    const TAIL: &[&str] = &[
+        "이라는", "라는", "이란", "란", "에서는", "에서", "에게", "으로", "로", "은", "는", "이",
+        "가", "을", "를", "의", "에", "도", "만",
+    ];
+    for p in TAIL {
+        if let Some(stem) = word.strip_suffix(p) {
+            // "미라클"처럼 받침 있는 말에서 "이/가"가 붙은 경우만 떼고,
+            // 한 글자 남는 경우(예: "이", "가")는 그대로 둔다.
+            if stem.chars().count() >= 2 {
+                return stem.to_string();
+            }
+        }
+    }
+    word.to_string()
 }
 
 /// "네이버에서 부산 날씨 검색해서 기억해 둬" → "부산 날씨"
@@ -1155,6 +1323,85 @@ mod tests {
             .as_i64()
             .unwrap()
             > 0);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn knowledge_questions_route_to_lookup() {
+        assert_eq!(
+            detect_intent("미라클이라는 단어의 뜻을 아냐?"),
+            Intent::Knowledge {
+                query: "미라클".into()
+            }
+        );
+        assert_eq!(
+            detect_intent("광합성이 뭐야?"),
+            Intent::Knowledge {
+                query: "광합성".into()
+            }
+        );
+        assert_eq!(
+            detect_intent("세종대왕이 누구야"),
+            Intent::Knowledge {
+                query: "세종대왕".into()
+            }
+        );
+        assert_eq!(
+            detect_intent("커피 알려줘"),
+            Intent::Knowledge {
+                query: "커피".into()
+            }
+        );
+        // 자기 자신·맥락 없는 질문은 대화로 남는다.
+        assert_eq!(detect_intent("너 누구야"), Intent::Chat);
+        assert_eq!(detect_intent("이게 뭐야"), Intent::Chat);
+        assert_eq!(detect_intent("오늘 뭐 하지"), Intent::Chat);
+    }
+
+    #[test]
+    fn knowledge_answer_uses_local_memory_first() {
+        let d = tmpdir("know");
+        let mut a = Agent::open(&d).unwrap();
+        a.store
+            .add(Entry {
+                kind: "naver".into(),
+                query: "미라클".into(),
+                title: "미라클".into(),
+                summary: "기적, 놀라운 일을 뜻한다".into(),
+                facts: vec!["기적, 놀라운 일을 뜻한다".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let r = a.chat("미라클이라는 단어의 뜻을 아냐?").unwrap();
+        assert_eq!(r.intent, "memory_answer", "{}", r.text);
+        assert!(r.text.contains("기적"), "{}", r.text);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reset_history_clears_only_turns() {
+        let d = tmpdir("reset");
+        let mut a = Agent::open(&d).unwrap();
+        a.store
+            .add(Entry {
+                kind: "naver".into(),
+                query: "업비트".into(),
+                title: "업비트".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        a.push_history("안녕", "안녕하세요");
+        assert_eq!(a.history.len(), 2);
+        let out = a.dispatch("{\"tool\":\"reset_history\"}");
+        let j = Json::parse(&out).unwrap();
+        assert_eq!(j.get("cleared").unwrap().as_i64(), Some(2));
+        assert!(a.history.is_empty());
+        assert_eq!(a.store.len(), 1, "기억은 남는다");
+        // 자연어로도 같은 동작
+        a.push_history("안녕", "안녕하세요");
+        let r = a.chat("새 대화").unwrap();
+        assert_eq!(r.intent, "reset_history");
+        assert!(a.history.is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 

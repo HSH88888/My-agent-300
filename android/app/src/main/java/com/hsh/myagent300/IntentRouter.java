@@ -95,7 +95,112 @@ public final class IntentRouter {
                 || low.contains("기억 몇") || low.contains("용량")) {
             return new Route(Kind.GROWTH, "", "");
         }
+        // 명시적 명령이 아닌 자연어 지식 질문("OO 뜻이 뭐야", "OO 누구야", "OO 알려줘")
+        // → 앱이 네이버 HTML 을 받아 학습·답변한다(모델이 지어내지 않게).
+        String know = knowledgeQuery(t);
+        if (know != null) {
+            return new Route(Kind.LEARN_NAVER, know, "");
+        }
         return new Route(Kind.CHAT, "", "");
+    }
+
+    /** 지식 질문 판별에 쓰는 단어(러스트 {@code tools::knowledge_query} 와 같은 규칙). */
+    private static final String[] NOT_KNOWLEDGE = {
+        "검색", "찾아", "기억", "목록", "성장", "지워", "삭제", "잊어", "새 대화", "주식",
+        "판단", "용량", "매수", "매도", "학습", "저장", "알림", "예약", "일정"
+    };
+
+    private static final String[] QUESTION_WORDS = {
+        "뜻", "의미", "뭐야", "뭐지", "뭐예요", "뭐에요", "무엇인가요", "무엇이야", "무슨",
+        "누구야", "누구지", "누구인가요", "누구세요", "알려줘", "알려 주세요", "알려주세요",
+        "가르쳐줘", "가르쳐 주세요", "설명해줘", "설명해 주세요"
+    };
+
+    private static final String[] QUESTION_DROP = {
+        "이라는 단어의 뜻을 아냐", "이라는 단어의 뜻", "라는 단어의 뜻", "이라는 단어", "라는 단어",
+        "단어의 뜻", "단어 뜻", "의 뜻", "뜻이 뭐야", "뜻은 뭐야", "뜻이 뭐지", "의미가 뭐야",
+        "의미는", "뜻", "의미", "무엇인가요", "무엇이야", "뭐예요", "뭐에요", "뭐야", "뭐지",
+        "누구인가요", "누구세요", "누구야", "누구지", "알려 주세요", "알려주세요", "알려줘",
+        "가르쳐 주세요", "가르쳐줘", "설명해 주세요", "설명해줘", "무슨", "대해서", "에 대해",
+        "아냐", "아세요", "혹시", "좀"
+    };
+
+    private static final String[] QUESTION_STOP = {
+        "이거", "그거", "저거", "이게", "그게", "저게", "이건", "그건", "저건", "단어", "말",
+        "것", "거", "나", "너", "당신", "정말", "진짜", "좀"
+    };
+
+    private static final String[] PARTICLES = {
+        "이라는", "라는", "이란", "란", "에서는", "에서", "에게", "으로", "로", "은", "는", "이",
+        "가", "을", "를", "의", "에", "도", "만"
+    };
+
+    /**
+     * 지식 질문이면 검색어만, 아니면 {@code null}.
+     *
+     * <p>예: "미라클이라는 단어의 뜻을 아냐?" → "미라클", "세종대왕이 누구야" → "세종대왕".
+     * 기억·검색 같은 명시적 명령과 자기 자신에 대한 질문("너 누구야")은 대화로 남긴다.
+     */
+    public static String knowledgeQuery(String text) {
+        if (text == null) {
+            return null;
+        }
+        String t = text.trim();
+        if (t.isEmpty()) {
+            return null;
+        }
+        String low = t.toLowerCase();
+        for (String k : NOT_KNOWLEDGE) {
+            if (low.contains(k)) {
+                return null;
+            }
+        }
+        if ((low.contains("너") || low.contains("당신"))
+                && (low.contains("누구") || low.contains("뭐") || low.contains("무엇"))) {
+            return null;
+        }
+        boolean looksLikeQuestion = false;
+        for (String k : QUESTION_WORDS) {
+            if (low.contains(k)) {
+                looksLikeQuestion = true;
+                break;
+            }
+        }
+        if (!looksLikeQuestion) {
+            return null;
+        }
+        String s = t;
+        for (String d : QUESTION_DROP) {
+            s = s.replace(d, " ");
+        }
+        java.util.List<String> words = new java.util.ArrayList<>();
+        for (String w : s.trim().split("\\s+")) {
+            String x = w.replaceAll("^[?.!,~'\"」』]+|[?.!,~'\"」』]+$", "").trim();
+            if (!x.isEmpty()) {
+                words.add(x);
+            }
+        }
+        if (!words.isEmpty()) {
+            int last = words.size() - 1;
+            words.set(last, trimParticle(words.get(last)));
+        }
+        java.util.List<String> keep = new java.util.ArrayList<>();
+        for (String w : words) {
+            if (!w.isEmpty() && !java.util.Arrays.asList(QUESTION_STOP).contains(w)) {
+                keep.add(w);
+            }
+        }
+        return keep.isEmpty() ? null : String.join(" ", keep);
+    }
+
+    /** "세종대왕이" → "세종대왕", "미라클이라는" → "미라클". 한 글자만 남으면 그대로 둔다. */
+    private static String trimParticle(String word) {
+        for (String p : PARTICLES) {
+            if (word.endsWith(p) && word.length() - p.length() >= 2) {
+                return word.substring(0, word.length() - p.length());
+            }
+        }
+        return word;
     }
 
     /** "네이버에서 부산 날씨 검색해서 기억해 둬" → "부산 날씨"

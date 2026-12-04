@@ -69,6 +69,8 @@ public class MainActivity extends Activity {
     private TextView engineInfo;
     private TextView dlStatus;
     private Button brainBtn;
+    /** 뇌 선택 버튼(1.5B/0.5B) — 받는 동안 같이 비활성화한다. */
+    private final List<Button> brainSelectors = new ArrayList<>();
     private Button urlBtn;
     private Button cancelBtn;
     private Button micBtn;
@@ -182,6 +184,30 @@ public class MainActivity extends Activity {
     private View buildChat() {
         LinearLayout v = new LinearLayout(this);
         v.setOrientation(LinearLayout.VERTICAL);
+
+        // 대화 화면 상단 바 — 지금 대화를 비우고 새로 시작한다(기억은 유지).
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(dp(12), 0, dp(8), 0);
+
+        TextView chatHead = new TextView(this);
+        chatHead.setText("대화");
+        chatHead.setTextColor(C_ACCENT);
+        chatHead.setTextSize(12);
+        chatHead.setTypeface(Typeface.DEFAULT_BOLD);
+        top.addView(chatHead, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button newChat = new Button(this);
+        newChat.setText("새 대화");
+        newChat.setAllCaps(false);
+        newChat.setTextSize(12);
+        newChat.setContentDescription("대화 목록을 비우고 새 대화 시작(영구 기억은 유지)");
+        newChat.setOnClickListener(x -> resetConversation());
+        top.addView(newChat);
+        v.addView(top, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         chatScroll = new ScrollView(this);
         chatList = new LinearLayout(this);
@@ -372,7 +398,7 @@ public class MainActivity extends Activity {
         v.addView(modelStatus);
 
         brainBtn = new Button(this);
-        brainBtn.setText("🧠 Qwen2.5-0.5B 뇌 파일(269MB) 바로 받기");
+        brainBtn.setText("🧠 Qwen2.5-1.5B 뇌(832MB) 바로 받기");
         brainBtn.setAllCaps(false);
         brainBtn.setOnClickListener(x -> startBrainFetch(""));
         v.addView(brainBtn);
@@ -381,9 +407,29 @@ public class MainActivity extends Activity {
         brainNote.setTextColor(C_DIM);
         brainNote.setTextSize(11);
         brainNote.setPadding(dp(4), 0, dp(4), dp(4));
-        brainNote.setText("v1.0.0 5조각을 순서대로 받아 하나로 합치고, SHA-256(53a670…bac11)과 "
-                + "RMA300 헤더를 확인한 뒤 자동으로 연결해요. 다시 누르면 이미 받은 조각은 건너뜁니다.");
+        brainNote.setText("v1.0.4 14조각(1.5B)을 순서대로 받아 하나로 합치고, SHA-256(e61f90…2121)과 "
+                + "RMA300 헤더를 확인한 뒤 자동으로 연결해요. 다시 누르면 이미 받은 조각은 건너뜁니다.\n"
+                + "아래 [경량]으로 0.5B(269MB, v1.0.0)를 받을 수도 있어요.");
         v.addView(brainNote);
+
+        // 뇌 선택 — 고성능(1.5B) / 경량(0.5B)
+        LinearLayout brainRow = new LinearLayout(this);
+        brainRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button pickHeavy = new Button(this);
+        pickHeavy.setText("1.5B (고성능)");
+        pickHeavy.setAllCaps(false);
+        pickHeavy.setOnClickListener(x -> startBrainFetch("1.5b"));
+        brainSelectors.add(pickHeavy);
+        brainRow.addView(pickHeavy, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button pickLight = new Button(this);
+        pickLight.setText("0.5B (경량)");
+        pickLight.setAllCaps(false);
+        pickLight.setOnClickListener(x -> startBrainFetch("0.5b"));
+        brainSelectors.add(pickLight);
+        brainRow.addView(pickLight, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        v.addView(brainRow);
 
         Button pick = new Button(this);
         pick.setText("📂 기기에서 .rma300 선택");
@@ -623,6 +669,17 @@ public class MainActivity extends Activity {
         if (query == null || query.isEmpty()) {
             return "무엇을 검색해서 기억할까요? 예: \"네이버에서 부산 날씨 검색해서 기억해 둬\"";
         }
+        // 1) 이미 기억에 있는 내용이면 인터넷을 쓰지 않는다(단어 뜻·상식 질문).
+        String ctx = engine.dispatch("{\"tool\":\"memory.context\",\"q\":"
+                + JsonUtil.quote(query) + "}");
+        Map<String, Object> cm = JsonUtil.parseObject(ctx == null ? "" : ctx);
+        String found = JsonUtil.str(cm, "context", "");
+        if (found.contains("[기억]")) {
+            String stick = replyText(engine.chat(originalText));
+            if (stick != null && !stick.trim().isEmpty() && !stick.startsWith("{")) {
+                return stick;
+            }
+        }
         String url = NaverClient.searchUrl(query);
         try {
             String html = NaverClient.fetch(url);
@@ -721,6 +778,39 @@ public class MainActivity extends Activity {
     }
 
     /** 말풍선만 만든다(로그·스크롤 없이). 스트리밍 말풍선을 먼저 띄울 때 쓴다. */
+    /**
+     * [새 대화] — 러스트 대화 이력을 비우고 화면 말풍선을 모두 지운다.
+     * 영구 기억(knowledge.jsonl)·프로필은 건드리지 않으며, 지금까지의 대화 로그는
+     * chat.log.old 로 옮겨 남긴다(지우지 않는다).
+     */
+    private void resetConversation() {
+        io.execute(() -> {
+            String js = engine.resetHistory();
+            Map<String, Object> m = JsonUtil.parseObject(js == null ? "" : js);
+            long cleared = JsonUtil.num(m, "cleared", 0);
+            File log = chatFile();
+            if (log.isFile() && log.length() > 0) {
+                File old = new File(getFilesDir(), "chat.log.old");
+                if (old.exists() && !old.delete()) {
+                    // 지우지 못해도 새 기록은 새 파일로 쌓인다.
+                }
+                if (!log.renameTo(old)) {
+                    log.delete();
+                }
+            }
+            ui.post(() -> {
+                chatList.removeAllViews();
+                lastTurnMeta = "";
+                addBubble("새 대화를 시작했어요. 기억 " + JsonUtil.num(
+                        JsonUtil.parseObject(Prefs.lastGrowth(this)), "current_memories", 0)
+                        + "건은 그대로예요. 무엇이든 물어보세요.", false);
+                status.setText(js == null ? "엔진이 열려 있지 않아 화면만 비웠어요"
+                        : "새 대화 · 이전 대화 " + cleared + "줄 비움");
+                scrollChatToBottom();
+            });
+        });
+    }
+
     private TextView addBubbleView(String text, boolean me) {
         TextView t = new TextView(this);
         t.setText(text);
@@ -953,9 +1043,13 @@ public class MainActivity extends Activity {
         final BrainFetcher job = new BrainFetcher(engine, ModelStore.modelsDir(this));
         fetcher = job;
         brainBtn.setEnabled(false);
+        for (Button b : brainSelectors) {
+            b.setEnabled(false);
+        }
         urlBtn.setEnabled(false);
         cancelBtn.setEnabled(true);
-        dlStatus.setText(input.isEmpty() ? "기본 뇌 다운로드 준비 중…" : "다운로드 준비 중…");
+        dlStatus.setText(input.isEmpty() ? "기본 뇌 다운로드 준비 중…"
+                : (input.equals("0.5b") ? "경량(0.5B) 뇌 다운로드 준비 중…" : "1.5B 뇌 다운로드 준비 중…"));
         io.execute(() -> job.run(input, new BrainFetcher.Listener() {
             @Override
             public void onState(String text) {
@@ -979,6 +1073,9 @@ public class MainActivity extends Activity {
             fetcher = null;
         }
         brainBtn.setEnabled(true);
+        for (Button b : brainSelectors) {
+            b.setEnabled(true);
+        }
         urlBtn.setEnabled(true);
         cancelBtn.setEnabled(false);
         Map<String, Object> m = JsonUtil.parseObject(finishJson);
@@ -1003,6 +1100,9 @@ public class MainActivity extends Activity {
             fetcher = null;
         }
         brainBtn.setEnabled(true);
+        for (Button b : brainSelectors) {
+            b.setEnabled(true);
+        }
         urlBtn.setEnabled(true);
         cancelBtn.setEnabled(false);
         dlStatus.setText("⚠ " + message);

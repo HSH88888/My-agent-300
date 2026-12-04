@@ -14,6 +14,7 @@
 //! agent-cli info   <모델.rma300>                           헤더/설정 출력
 //! agent-cli tokens <모델.rma300> "텍스트"                  토크나이즈 확인
 //! agent-cli gen    <모델.rma300> "프롬프트" [--max N] [--temp T] [--seed S]
+//! agent-cli gen-parts "프롬프트" <part1> <part2> … [--max N]   조각을 합치지 않고 추론
 //! agent-cli serve  <저장소디렉터리> [--model m] [--port 8787]  로컬 JSON HTTP API
 //! ```
 
@@ -46,6 +47,7 @@ fn main() {
         "info" => cmd_info(rest),
         "tokens" => cmd_tokens(rest),
         "gen" => cmd_gen(rest),
+        "gen-parts" => cmd_gen_parts(rest),
         "serve" => cmd_serve(rest),
         other => {
             eprintln!("알 수 없는 명령: {other}");
@@ -488,6 +490,52 @@ fn cmd_tokens(rest: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("로드 실패: {e}");
+            1
+        }
+    }
+}
+
+/// 조각 파일들을 합치지 않고 바로 추론한다(파일 크기 상한이 있는 환경용).
+fn cmd_gen_parts(rest: &[String]) -> i32 {
+    let pos = positional(rest);
+    if pos.len() < 3 {
+        eprintln!("사용법: agent-cli gen-parts \"프롬프트\" <part1> <part2> … [--max N] [--temp T]");
+        return 2;
+    }
+    let parts: Vec<String> = pos[1..].to_vec();
+    let model = match Model::load_parts(&parts) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("로드 실패: {e}");
+            return 1;
+        }
+    };
+    eprintln!(
+        "조각 {}개 · {}층 · hidden {} · vocab {} · {}",
+        parts.len(),
+        model.cfg.n_layers,
+        model.cfg.hidden,
+        model.cfg.vocab_size,
+        model.cfg.name
+    );
+    let params = GenParams {
+        max_new: flag_u64(rest, "--max", 32) as usize,
+        temperature: flag_f32(rest, "--temp", 0.28),
+        top_k: flag_u64(rest, "--topk", 20) as usize,
+        top_p: flag_f32(rest, "--topp", 0.85),
+        seed: flag_u64(rest, "--seed", 1234),
+        ..Default::default()
+    };
+    let t0 = std::time::Instant::now();
+    match tools::generate(&model, &pos[0], &params, model.cfg.max_seq.min(512)) {
+        Ok(out) => {
+            let dt = t0.elapsed().as_secs_f32();
+            println!("{out}");
+            eprintln!("[{:.2}s]", dt);
+            0
+        }
+        Err(e) => {
+            eprintln!("생성 실패: {e}");
             1
         }
     }
