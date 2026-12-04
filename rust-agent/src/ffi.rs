@@ -9,6 +9,7 @@
 use crate::json::{quote, Json};
 use crate::tools::Agent;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::Path;
 use std::sync::Mutex;
 
 pub struct RmaAgent {
@@ -266,6 +267,80 @@ pub extern "C" fn rma_string_free(s: *mut c_char) {
     }
 }
 
+// ---------------------------------------------------------------- 뇌 조각(다운로드 계획·병합)
+
+/// 입력(빈 값=기본 뇌 / `.rma300` URL / `.partNN` URL / 여러 줄·쉼표 목록) → 다운로드 계획 JSON.
+/// 앱은 이 JSON 대로 조각을 받아 오고, 마지막에 [`rma_brain_finish`] 로 합친다.
+#[no_mangle]
+pub extern "C" fn rma_brain_plan(input: *const c_char) -> *mut c_char {
+    let raw = cstr(input).unwrap_or_default();
+    let out = match crate::brain::plan_for(&raw) {
+        Ok(p) => p.to_json(),
+        Err(e) => crate::tools::err_json(&e),
+    };
+    into_ptr(out)
+}
+
+/// 받아 둔 조각을 합치고 SHA-256·크기·`RMA300` 헤더를 검증한 뒤 모델로 연결한다.
+///
+/// `spec` = `{"dir":"…/models","target":"x.rma300","expected_sha256":"…","expected_size":N,"files":["x.part01.dl",…]}`
+#[no_mangle]
+pub extern "C" fn rma_brain_finish(a: *mut RmaAgent, spec: *const c_char) -> *mut c_char {
+    let Some(agent) = (unsafe { a.as_ref() }) else {
+        return into_ptr(crate::tools::err_json("null agent"));
+    };
+    let spec = cstr(spec).unwrap_or_default();
+    match agent.inner.lock() {
+        Ok(mut g) => into_ptr(brain_finish_json(Some(&mut g), &spec)),
+        Err(_) => into_ptr(crate::tools::err_json("poisoned")),
+    }
+}
+
+/// 합치기·검증·모델 연결 공통 구현(JNI 와 C ABI 가 함께 쓴다).
+fn brain_finish_json(agent: Option<&mut Agent>, spec: &str) -> String {
+    let j = match Json::parse(spec) {
+        Ok(j) => j,
+        Err(e) => return crate::tools::err_json(&format!("bad spec json: {e}")),
+    };
+    let dir = j.str_at("dir").unwrap_or_default();
+    if dir.is_empty() {
+        return crate::tools::err_json("dir 가 없습니다");
+    }
+    let target = j
+        .str_at("target")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::brain::DEFAULT_BRAIN_NAME.to_string());
+    let sha = j.str_at("expected_sha256").unwrap_or_default();
+    let size = j.get("expected_size").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+    let files: Vec<String> = j
+        .get("files")
+        .and_then(|v| v.as_arr())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let verified = match crate::brain::merge_parts(Path::new(&dir), &files, &target, &sha, size) {
+        Ok(v) => v,
+        Err(e) => return crate::tools::err_json(&e),
+    };
+    let mut model_loaded = false;
+    if let Some(g) = agent {
+        if g.load_model(&verified.path).is_ok() {
+            model_loaded = true;
+        }
+    }
+    let mut o = Json::obj();
+    o.set("ok", Json::Bool(true));
+    o.set("path", Json::Str(verified.path.clone()));
+    o.set("size", Json::Num(verified.size as f64));
+    o.set("sha256", Json::Str(verified.sha256.clone()));
+    o.set("magic_ok", Json::Bool(verified.magic_ok));
+    o.set("model_loaded", Json::Bool(model_loaded));
+    o.dumps()
+}
+
 fn dispatch_simple(a: *mut RmaAgent, req: &str) -> *mut c_char {
     let Some(agent) = (unsafe { a.as_ref() }) else {
         return into_ptr(crate::tools::err_json("null agent"));
@@ -345,6 +420,45 @@ mod tests {
     fn version_returns() {
         let v = take(rma_version());
         assert!(!v.is_empty());
+    }
+
+    #[test]
+    fn brain_plan_and_finish_via_c_abi() {
+        let p = take(rma_brain_plan(CString::new("").unwrap().as_ptr()));
+        assert!(p.contains("\"is_default\":true"), "{p}");
+        assert!(p.contains("part05"), "{p}");
+        let bad = take(rma_brain_plan(CString::new("ftp://x/y").unwrap().as_ptr()));
+        assert!(bad.contains("\"ok\":false"), "{bad}");
+
+        // 조각 2개를 임시 폴더에 만들고 spec 으로 합치기·검증·모델 연결
+        let dir = std::env::temp_dir().join(format!("rma300-ffi-brain-{}", crate::now_unix()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut full = Vec::new();
+        full.extend_from_slice(&crate::model::MAGIC);
+        full.extend_from_slice(&[0x5au8; 4096]);
+        std::fs::write(dir.join("b.rma300.part01.dl"), &full[..2000]).unwrap();
+        std::fs::write(dir.join("b.rma300.part02.dl"), &full[2000..]).unwrap();
+        let sha = crate::brain::sha256_bytes(&full);
+        let spec = format!(
+            "{{\"dir\":{},\"target\":\"b.rma300\",\"expected_sha256\":\"{sha}\",\"expected_size\":{},\"files\":[\"b.rma300.part01.dl\",\"b.rma300.part02.dl\"]}}",
+            quote(&dir.display().to_string()),
+            full.len()
+        );
+        let a = open_tmp("brain-finish");
+        let out = take(rma_brain_finish(a, CString::new(spec.clone()).unwrap().as_ptr()));
+        // 이 조각들은 진짜 모델 포맷이 아니므로 검증은 통과하되 모델 로드는 실패한다
+        assert!(out.contains("\"ok\":true"), "{out}");
+        assert!(out.contains("\"magic_ok\":true"), "{out}");
+        // 합치면 조각은 정리된다 — 잘못된 해시 검사는 조각을 다시 만들어 확인
+        assert!(!dir.join("b.rma300.part01.dl").exists());
+        std::fs::write(dir.join("b.rma300.part01.dl"), &full[..2000]).unwrap();
+        std::fs::write(dir.join("b.rma300.part02.dl"), &full[2000..]).unwrap();
+        let wrong = spec.replace(&sha, &"00".repeat(32));
+        let out2 = take(rma_brain_finish(a, CString::new(wrong).unwrap().as_ptr()));
+        assert!(out2.contains("\"ok\":false"), "{out2}");
+        rma_agent_free(a);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -677,5 +791,56 @@ pub mod jni {
             Ok(_) => 0,
             Err(_) => -3,
         }
+    }
+
+    /// 모델 파일(조각 URL/단일 URL) → 조각 다운로드 계획 JSON. 핸들 없이도 쓸 수 있다(static).
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeBrainPlan(
+        env: JniEnv,
+        _c: JObject,
+        input: JString,
+    ) -> JString {
+        let raw = unsafe { get_string(env, input) }.unwrap_or_default();
+        chat_guard!(env, {
+            match crate::brain::plan_for(&raw) {
+                Ok(p) => p.to_json(),
+                Err(e) => err(&e),
+            }
+        })
+    }
+
+    /// 받아 둔 조각 → 병합·SHA-256·헤더 검증 → 모델 자동 연결. 결과 JSON.
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeBrainFinish(
+        env: JniEnv,
+        _c: JObject,
+        handle: i64,
+        spec: JString,
+    ) -> JString {
+        let spec = unsafe { get_string(env, spec) }.unwrap_or_default();
+        chat_guard!(env, {
+            let Some(a) = agent(handle) else { return err("agent not open") };
+            let Ok(mut g) = a.inner.lock() else { return err("poisoned") };
+            brain_finish_json(Some(&mut g), &spec)
+        })
+    }
+
+    /// 이미 받은 `.rma300` 파일도 같은 기준(SHA-256·크기·헤더)으로 검사한다.
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeBrainVerify(
+        env: JniEnv,
+        _c: JObject,
+        path: JString,
+        expected_sha: JString,
+        expected_size: i64,
+    ) -> JString {
+        let p = unsafe { get_string(env, path) }.unwrap_or_default();
+        let sha = unsafe { get_string(env, expected_sha) }.unwrap_or_default();
+        chat_guard!(env, {
+            match crate::brain::verify_file(Path::new(&p), &sha, expected_size.max(0) as u64) {
+                Ok(v) => v.to_json(),
+                Err(e) => err(&e),
+            }
+        })
     }
 }

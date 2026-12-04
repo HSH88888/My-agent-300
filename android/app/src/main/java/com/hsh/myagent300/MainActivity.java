@@ -63,6 +63,12 @@ public class MainActivity extends Activity {
     private TextView memoryText;
     private TextView modelStatus;
     private TextView engineInfo;
+    private TextView dlStatus;
+    private Button brainBtn;
+    private Button urlBtn;
+    private Button cancelBtn;
+    /** 진행 중인 다운로드(없으면 null). 러스트가 계획·병합·검증을 맡고 이 객체는 전송만 한다. */
+    private BrainFetcher fetcher;
     private LinearLayout tabBar;
     private View[] tabs = new View[4];
 
@@ -342,6 +348,20 @@ public class MainActivity extends Activity {
         modelStatus.setText("모델 확인 중…");
         v.addView(modelStatus);
 
+        brainBtn = new Button(this);
+        brainBtn.setText("🧠 Qwen2.5-0.5B 뇌 파일(269MB) 바로 받기");
+        brainBtn.setAllCaps(false);
+        brainBtn.setOnClickListener(x -> startBrainFetch(""));
+        v.addView(brainBtn);
+
+        TextView brainNote = new TextView(this);
+        brainNote.setTextColor(C_DIM);
+        brainNote.setTextSize(11);
+        brainNote.setPadding(dp(4), 0, dp(4), dp(4));
+        brainNote.setText("v1.0.0 5조각을 순서대로 받아 하나로 합치고, SHA-256(53a670…bac11)과 "
+                + "RMA300 헤더를 확인한 뒤 자동으로 연결해요. 다시 누르면 이미 받은 조각은 건너뜁니다.");
+        v.addView(brainNote);
+
         Button pick = new Button(this);
         pick.setText("📂 기기에서 .rma300 선택");
         pick.setAllCaps(false);
@@ -358,17 +378,38 @@ public class MainActivity extends Activity {
         v.addView(pick);
 
         final EditText url = new EditText(this);
-        url.setHint("모델 URL (예: https://…/model.rma300)");
+        url.setHint("모델 URL — .rma300 하나 또는 .part01 (여러 개면 줄바꿈·쉼표)");
         url.setTextColor(Color.WHITE);
         url.setHintTextColor(C_DIM);
-        url.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        url.setInputType(InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        url.setMaxLines(4);
         v.addView(url);
 
-        Button dl = new Button(this);
-        dl.setText("⬇ URL에서 내려받기");
-        dl.setAllCaps(false);
-        dl.setOnClickListener(x -> downloadModel(url.getText().toString().trim()));
-        v.addView(dl);
+        urlBtn = new Button(this);
+        urlBtn.setText("⬇ URL에서 내려받기");
+        urlBtn.setAllCaps(false);
+        urlBtn.setOnClickListener(x -> startBrainFetch(url.getText().toString().trim()));
+        v.addView(urlBtn);
+
+        cancelBtn = new Button(this);
+        cancelBtn.setText("■ 받기 취소");
+        cancelBtn.setAllCaps(false);
+        cancelBtn.setEnabled(false);
+        cancelBtn.setOnClickListener(x -> {
+            if (fetcher != null) {
+                fetcher.cancel();
+                cancelBtn.setEnabled(false);
+                dlStatus.setText("취소하는 중… (받은 조각은 남겨 두어요)");
+            }
+        });
+        v.addView(cancelBtn);
+
+        dlStatus = new TextView(this);
+        dlStatus.setTextColor(C_DIM);
+        dlStatus.setTextSize(11);
+        dlStatus.setPadding(dp(4), dp(4), dp(4), dp(8));
+        dlStatus.setText("아직 받지 않았어요.");
+        v.addView(dlStatus);
 
         Button reload = new Button(this);
         reload.setText("현재 모델 다시 읽기");
@@ -684,6 +725,11 @@ public class MainActivity extends Activity {
                         .append(ModelStore.humanSize(f.length())).append(")\n");
             }
         }
+        long[] partial = ModelStore.partialInfo(this);
+        if (partial[0] > 0) {
+            sb.append("\n받다 만 조각 ").append(partial[0]).append("개 (").append(ModelStore.humanSize(partial[1]))
+                    .append(") — 같은 버튼을 다시 누르면 이어받아요\n");
+        }
         modelStatus.setText(sb.toString());
         if (engineInfo != null) {
             engineInfo.setText("엔진: 순수 러스트 rma300 " + AgentEngine.version() + "\n"
@@ -723,32 +769,78 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void downloadModel(String url) {
-        if (url.isEmpty()) {
-            Toast.makeText(this, "URL을 입력하세요", Toast.LENGTH_SHORT).show();
+    /**
+     * 기본 뇌/URL 다운로드 시작. input 이 비면 5조각 기본 뇌(269MB)를 원클릭으로 받는다.
+     * 계획·병합·SHA-256 검증·모델 연결은 순수 러스트 엔진(JNI)이 한다.
+     */
+    private void startBrainFetch(String input) {
+        if (fetcher != null) {
+            Toast.makeText(this, "아직 받는 중이에요", Toast.LENGTH_SHORT).show();
             return;
         }
-        Toast.makeText(this, "내려받기 시작…", Toast.LENGTH_SHORT).show();
-        io.execute(() -> {
-            try {
-                File f = ModelStore.download(this, url, (done, total) -> {
-                    if (total > 0 && done % (8 * 1024 * 1024) < 64 * 1024) {
-                        int pct = (int) (done * 100 / total);
-                        ui.post(() -> status.setText("모델 내려받는 중 " + pct + "%"));
-                    }
-                });
-                int rc = EngineHolder.loadModel(this, f.getAbsolutePath());
-                ui.post(() -> {
-                    Toast.makeText(this, rc == 0 ? "모델 연결 완료" : "다운로드했지만 로드 실패",
-                            Toast.LENGTH_SHORT).show();
-                    refreshStatusAsync();
-                    updateModelCard();
-                });
-            } catch (Exception e) {
-                ui.post(() -> Toast.makeText(this, "다운로드 실패: " + e.getMessage(),
-                        Toast.LENGTH_LONG).show());
+        if (!AgentEngine.isNativeAvailable()) {
+            Toast.makeText(this, "러스트 엔진(.so)을 불러오지 못해 다운로드를 시작할 수 없어요",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        final BrainFetcher job = new BrainFetcher(engine, ModelStore.modelsDir(this));
+        fetcher = job;
+        brainBtn.setEnabled(false);
+        urlBtn.setEnabled(false);
+        cancelBtn.setEnabled(true);
+        dlStatus.setText(input.isEmpty() ? "기본 뇌 다운로드 준비 중…" : "다운로드 준비 중…");
+        io.execute(() -> job.run(input, new BrainFetcher.Listener() {
+            @Override
+            public void onState(String text) {
+                ui.post(() -> dlStatus.setText(text));
             }
-        });
+
+            @Override
+            public void onDone(String finishJson) {
+                ui.post(() -> finishBrainFetch(job, finishJson));
+            }
+
+            @Override
+            public void onError(String message, boolean resumable) {
+                ui.post(() -> failBrainFetch(job, message));
+            }
+        }));
+    }
+
+    private void finishBrainFetch(BrainFetcher job, String finishJson) {
+        if (fetcher == job) {
+            fetcher = null;
+        }
+        brainBtn.setEnabled(true);
+        urlBtn.setEnabled(true);
+        cancelBtn.setEnabled(false);
+        Map<String, Object> m = JsonUtil.parseObject(finishJson);
+        String path = JsonUtil.str(m, "path", "");
+        long size = JsonUtil.num(m, "size", 0);
+        String sha = JsonUtil.str(m, "sha256", "");
+        boolean loaded = JsonUtil.bool(m, "model_loaded", false);
+        if (!path.isEmpty()) {
+            Prefs.setModelPath(this, path);
+        }
+        dlStatus.setText("완료 · " + (path.isEmpty() ? "" : new File(path).getName())
+                + " (" + ModelStore.humanSize(size) + ")\nSHA-256 " + sha
+                + (loaded ? "\n모델 연결됨 (지금부터 뇌를 씁니다)" : "\n파일은 받았지만 모델 로드는 실패했어요"));
+        Toast.makeText(this, loaded ? "뇌 파일을 받아 연결했어요" : "파일은 받았지만 로드에 실패했어요",
+                Toast.LENGTH_LONG).show();
+        refreshStatusAsync();
+        updateModelCard();
+    }
+
+    private void failBrainFetch(BrainFetcher job, String message) {
+        if (fetcher == job) {
+            fetcher = null;
+        }
+        brainBtn.setEnabled(true);
+        urlBtn.setEnabled(true);
+        cancelBtn.setEnabled(false);
+        dlStatus.setText("⚠ " + message);
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        updateModelCard();
     }
 
     @Override

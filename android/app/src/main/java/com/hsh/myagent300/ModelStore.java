@@ -11,8 +11,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -82,44 +80,19 @@ public final class ModelStore {
         void onProgress(long done, long total);
     }
 
-    public static File download(Context c, String url, Progress progress) throws IOException {
-        File target = unique(modelsDir(c), "model.rma300");
-        File part = new File(target.getParentFile(), target.getName() + ".part");
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-        try {
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(30000);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", NaverClient.USER_AGENT);
-            int code = conn.getResponseCode();
-            if (code >= 400) {
-                throw new IOException("HTTP " + code);
-            }
-            long total = conn.getContentLengthLong();
-            try (InputStream in = conn.getInputStream();
-                 OutputStream os = new FileOutputStream(part)) {
-                byte[] buf = new byte[64 * 1024];
-                long done = 0;
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    os.write(buf, 0, n);
-                    done += n;
-                    if (done > MAX_MODEL_BYTES) {
-                        throw new IOException("모델 파일이 너무 큽니다(500MB 초과)");
-                    }
-                    if (progress != null) {
-                        progress.onProgress(done, total);
-                    }
-                }
-            }
-        } finally {
-            conn.disconnect();
+    /**
+     * 받다 만 조각들(`*.dl`)의 개수와 크기. 재시도·이어받기 UI 에 쓴다.
+     * (계획·병합·검증은 러스트 `brain` 모듈, 전송은 {@link BrainFetcher}) */
+    public static long[] partialInfo(Context c) {
+        File[] fs = modelsDir(c).listFiles((dir, name) -> name.endsWith(".dl"));
+        if (fs == null || fs.length == 0) {
+            return new long[]{0, 0};
         }
-        if (!part.renameTo(target)) {
-            throw new IOException("파일 저장 실패");
+        long bytes = 0;
+        for (File f : fs) {
+            bytes += f.length();
         }
-        Prefs.setModelPath(c, target.getAbsolutePath());
-        return target;
+        return new long[]{fs.length, bytes};
     }
 
     public static void delete(Context c, File f) {

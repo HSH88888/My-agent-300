@@ -9,6 +9,7 @@
 //! - [`naver_learn`]: 네이버 검색 HTML 수집/사실 추출/학습
 //! - [`tools`]      : 도구 디스패처 (외부 앱·CLI·JNI 공용 JSON 인터페이스)
 //! - [`stock_support`] : 주식 판단 서포트 (BUY/HOLD/SELL + 근거)
+//! - [`brain`]      : 기본 뇌 조각 다운로드 계획·병합·SHA-256 무결성 검증
 //! - [`ffi`]        : C ABI (`cdylib`/`staticlib`), 안드로이드 JNI는 C 셰임 경유
 
 pub mod json;
@@ -21,6 +22,7 @@ pub mod naver_learn;
 pub mod rng;
 pub mod tools;
 pub mod stock_support;
+pub mod brain;
 pub mod ffi;
 
 use std::fmt;

@@ -126,6 +126,38 @@ public final class AgentEngine {
         return handle == 0 ? -1 : nativeLoadModel(handle, path);
     }
 
+    // ------------------------------------------------------------ 기본 뇌(모델) 다운로드
+
+    /**
+     * 입력(반 값=기본 뇌 / `.rma300` URL / `.partNN` URL / 여러 줄·쉼표 목록) → 조각 다운로드
+     * 계획 JSON. 계획·검증 규칙은 러스트({@code brain})가 정한다. 네이티브가 없으니 null.
+     */
+    public static String brainPlan(String input) {
+        if (!LOADED) {
+            return null;
+        }
+        try {
+            return nativeBrainPlan(input == null ? "" : input);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 받아 둔 조각들을 합치고 SHA-256·크기·`RMA300` 헤더를 검증한 뒤 모델로 자동 연결한다.
+     *
+     * @param spec {"dir":…,"target":…,"expected_sha256":…,"expected_size":N,"files":[…]} JSON
+     * @return {"ok":true,"path":…,"size":…,"sha256":…,"model_loaded":true} JSON
+     */
+    public synchronized String brainFinish(String spec) {
+        return handle == 0 ? null : nativeBrainFinish(handle, spec);
+    }
+
+    /** 이미 받은 `.rma300` 파일을 같은 기준으로 검증(크기·SHA-256·헤더). */
+    public synchronized String brainVerify(String path, String expectedSha256, long expectedSize) {
+        return handle == 0 ? null : nativeBrainVerify(path, expectedSha256, expectedSize);
+    }
+
     // ------------------------------------------------------------ native
 
     private static native String nativeVersion();
@@ -151,6 +183,12 @@ public final class AgentEngine {
     private static native String nativeDeviceFacts(long handle, String factsJson);
 
     private static native String nativeStockJudge(long handle, String ctxJson);
+
+    private static native String nativeBrainPlan(String input);
+
+    private native String nativeBrainFinish(long handle, String spec);
+
+    private native String nativeBrainVerify(String path, String expectedSha256, long expectedSize);
 
     private static native int nativeLoadModel(long handle, String path);
 }
