@@ -10,8 +10,8 @@ android {
         applicationId = "com.hsh.myagent300"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
         // 순수 러스트 엔진은 arm64-v8a JNI .so 로 들어간다(모델 파일은 APK 에 넣지 않음).
         ndk {
             abiFilters += listOf("arm64-v8a")

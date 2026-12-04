@@ -25,7 +25,7 @@
 ```bash
 # 빌드 & 테스트 (외부 크레이트 0개, 오프라인 빌드 가능)
 cd rust-agent
-cargo test                 # 54개 테스트
+cargo test                 # 83개 테스트
 cargo build --release      # agent-cli + librma300.{so,a}
 
 # 모델 변환 (약 282MB .rma300 생성, torch/safetensors 불필요 — numpy 만 사용)
@@ -243,18 +243,57 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
 
 | 탭 | 기능 |
 |----|------|
-| **대화** | 로컬 엔진과 대화(모델 없으면 규칙/기억 모드). **답변 말풍선이 먼저 생기고 토큰이 나오는 대로 채워지며**, 상태줄에 `답변 생성 중… (N토큰)` 이 표시됩니다. "네이버에서 OO 검색해서 기억해 둬" → 자동 학습 후 답변. 최근 20줄은 `chat.log` 에 남습니다. |
+| **대화** | 로컬 엔진과 대화(모델 없으면 규칙/기억 모드). 입력줄 **🎤 버튼으로 말해서 입력**(기기 음성 인식, 한국어)하고, **답변 말풍선이 먼저 생기고 토큰이 나오는 대로 채워지며**, 상태줄에 `답변 생성 중… (N토큰 · X.X tok/s)` 이 표시됩니다. 완료되면 말풍선 아래에 `N토큰 · X.X tok/s · 모델 크기 · 기억 N건` 메타 줄이 남습니다. "네이버에서 OO 검색해서 기억해 둬" → 자동 학습 후 답변. 최근 20줄은 `chat.log` 에 남습니다. |
 | **성장** | 처음 vs 지금(기억 수·용량·증가분), 네이버 학습/폰 정보/교정 건수, 성장 타임라인, **폰 정보 갱신**(기기·OS·화면·언어·설치 앱 목록 스냅샷) |
 | **기억** | 저장된 기억 목록(종류/요약/id), 교정 입력(자기 개선) |
 | **설정** | **뇌 파일 원클릭 받기**(269MB 5조각→합치기→SHA-256 검증→자동 연결) / `.rma300` 파일 선택(SAF) / URL 다운로드 / 모델 다시 읽기, 외부 앱 연동 스위치와 방법 안내, 엔진 정보 |
 
-### 실시간 스트리밍 · 멀티코어 추론 (v1.0.2)
+### 음성 입력 · tok/s 표시 · 상주 워커 · NEON (v1.0.3)
 
+**1) 음성 입력 (`🎤`)** — `MainActivity.java`, `AndroidManifest.xml`
+
+- 입력줄의 `전송` 옆 **`🎤`** 버튼 → `RecognizerIntent.ACTION_RECOGNIZE_SPEECH`(`LANGUAGE_MODEL_FREE_FORM`, `ko-KR`)로
+  기기의 음성 인식 앱을 부릅니다(외부 라이브러리 없음, RECORD_AUDIO 권한 불필요).
+- 인식된 문장을 입력칸에 넣고 **커서를 끝으로** 둡니다(기존 글자가 있으면 공백으로 이어 붙임) → 확인 후 `전송`.
+- 음성 인식 앱이 없는 기기(`ActivityNotFoundException`)에서는 토스트+상태줄로
+  "Google 음성 인식 설치 · 기본 앱 지정" 안내를 보여 줍니다(조용히 실패하지 않음).
+- Android 11+ 패키지 가시성 대응: 매니페스트 `<queries>` 에 `android.speech.action.RECOGNIZE_SPEECH`,
+  `android.speech.RecognitionService` 를 선언했습니다.
+
+**2) 초당 토큰 속도 (`tok/s`)** — `StreamBuffer.java`
+
+- 생성 중: `답변 생성 중… (14토큰 · 6.2 tok/s)`, 완료 후: `14토큰 · 6.2 tok/s`.
+- 속도는 **첫 토큰이 온 뒤부터** 잰다(프롬프트 처리·모델 로드 시간 제외). 토큰이 1개뿐이면 스트리밍 시작부터 잰다.
+- 시계(`StreamBuffer.Clock`)를 주입할 수 있어 가짜 시계로 **단위 검증**합니다(`StreamBufferTest` 10개).
+- 완료 후 AI 말풍선 아래 작은 회색 메타 줄과 상태줄 앞에 `N토큰 · X.X tok/s · 모델 파일(크기) · 기억 N건` 를 남깁니다.
+
+**3) 상주 워커 스레드 풀** — `rust-agent/src/model.rs`
+
+- 예전에는 `Model::matvec` 마다 `std::thread::scope` 로 스레드를 **만들고 없앴습니다**(토큰 하나에 수십 번 → 생성/해제 비용 누적).
+- 이제 프로세스당 한 번만 워커를 띄워 두고 `Condvar` 로 재웁니다. 일감은 행 구간이고 워커가 커서를 나눠 가져가므로
+  (work-stealing), 계산되는 행과 순서는 예전과 같아 **결과는 비트 단위로 동일**합니다.
+- 워커는 256KB 스택, 최대 6개. 하나도 못 띄우면 조용히 순차 경로로 대체합니다.
+- 늦게 깬 워커가 **이전 일감의 포인터로 새 일감 구간을 잡는 경쟁**을 epoch 로 막았고,
+  `resident_pool_reuse_stays_bit_identical`(2/3/4/6스레드 × 40회 반복) 테스트로 검증합니다.
+
+**4) aarch64 NEON SIMD** — `rust-agent/src/quant.rs`
+
+- `#[cfg(target_arch = "aarch64")]` 에서 `std::arch::aarch64` 인트린식만으로(외부 크레이트 0개)
+  `dot_q4`·`dot_i8`·`dot_f32` 를 128-bit 벡터로 계산합니다.
+- Q4: 8바이트씩 니블을 `vand`/`vshr` → `vmovl`(정수 widen) → `vcvtq_f32` 로 정확히 펼친 뒤 `vfmaq_f32` 로 누적.
+- I8: `vld1_s8` → `vmovl_s8`/`vmovl_high_s16` → `vcvtq_f32_s32` → `vfmaq_f32`.
+- F32: 16개씩 4개 누산기에 FMA, 마지막에 `vaddvq_f32`.
+- 값이 달라질 수 있는 곳은 **f32 덧셈 순서뿐**입니다(정수 확장은 정확). 스칼라 기준 구현(`dot_q4_scalar` 등)을 남겨 두고,
+  모든 플랫폼에서 도는 레인 순서 에뮬레이션 테스트 + aarch64에서 도는 `neon_matches_scalar_reference` 로 확인합니다.
+- `aarch64-linux-android` 릴리스 크로스 빌드(`build-native.sh`)로 컴파일·링크하며, 생성된 코드에
+  `fmla`/`ld1`/`ushll`/`scvtf` 등 NEON 명령이 실제로 들어가는 것을 확인했습니다.
+
+### 실시간 스트리밍 · 멀티코어 추론 (v1.0.2)
 "생각 중…"에서 멈춘 것처럼 보이던 문제를 두 갈래로 고쳤습니다.
 
 **1) 멀티코어** — `rust-agent/src/model.rs`
 
-- `Model::matvec` 가 `std::thread::scope` 로 **행 구간을 나눠** 여러 코어에서 내적합니다.
+- `Model::matvec` 가 `std::thread::scope` 로 **행 구간을 나눠** 여러 코어에서 내적합니다(v1.0.3에서 상주 워커 풀로 교체 — 위 항목).
   스레드 수는 `available_parallelism()` 을 최대 `MAX_THREADS=6` 까지, 행×열이 20만 미만이거나
   행이 32개 미만이면 **1스레드로 자동 폴백**(스레드 생성 비용이 이득보다 큰 구간).
 - 결과는 스레드 수와 **비트 단위로 동일**합니다(행마다 독립 계산). `tests/streaming_parallel.rs` 가 1/2/3/4/6스레드를 비교합니다.
@@ -356,9 +395,9 @@ rma_string_free(r);
 
 | 항목 | 결과 |
 |------|------|
-| `cargo test` | **79개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어 matvec 동일성·스트리밍 조각·UTF-8 스트림) |
-| `./gradlew testDebugUnitTest` | **40개 통과** (의도 라우팅, 성장 포맷, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼) |
-| `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.8MB**(1,886,377바이트), `lib/arm64-v8a/librma_agent.so`(981,784바이트) 포함 |
+| `cargo test` | **83개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성·스트리밍 조각·UTF-8 스트림 + NEON 레인 순서) |
+| `./gradlew testDebugUnitTest` | **46개 통과** (의도 라우팅, 성장 포맷, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
+| `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.8MB**(1,887,205바이트, versionCode 4 / 1.0.3), `lib/arm64-v8a/librma_agent.so`(982,472바이트) 포함 |
 | 실제 모델 변환 | Qwen2.5-0.5B-Instruct 988MB bf16 → **281.9MB** `.rma300` (67초) |
 | 실제 모델 추론 (PC) | 영어/한국어 ChatML 생성 정상 — 575 → **112 ms/토큰** (2코어, v1.0.2) |
 | JNI 경계 (호스트 JVM) | open/chat/learnHtml/growth/memory/stock/feedback/deviceFacts 정상 + **nativeChatStream 72조각 콜백**, 콜백이 예외를 던져도 엔진은 최종 JSON 반환 |
@@ -368,8 +407,9 @@ rma_string_free(r);
 
 - 토크나이저 전처리 분할은 GPT-2/Qwen 정규식을 **근사**한 것입니다(정규식 크레이트 없이 문자 분류). 일반 텍스트는
   동일하게 동작하지만, 특수 공백/기호 조합에서 토큰 경계가 달라질 수 있습니다.
-- 추론 커널은 아직 **SIMD(ARM NEON) 없이 스칼라**입니다. 멀티스레드 `matvec` 로 2코어에서 5배까지 올렸고,
-  다음 확장 지점은 `quant::dot_q4` 의 NEON 내적입니다(그 전까지는 스레드 수가 가장 큰 손잡이).
+- 추론 커널은 aarch64에서 **NEON SIMD**(`quant::dot_q4`·`dot_i8`·`dot_f32`, v1.0.3)를 씁니다. 그 밖의 아키텍처는 스칼라이고,
+  멀티스레드·상주 워커 `matvec` 과 함께 스레드 수가 여전히 가장 큰 손잡이입니다. NEON 결과는 스칼라와
+  f32 덧셈 순서만 달라 반올림 오차 수준입니다(실기기 실행 검증은 아직 없음).
 - 안드로이드 빌드는 NDK `libunwind` 가 없는 부분 설치 환경을 위해 `panic=abort` 로 링크합니다.
 - `.rma300`(282MB)은 저장소에 커밋하지 않습니다(`.gitignore`). 변환 스크립트로 직접 만드세요.
 - 모델 라이선스는 원 모델(Qwen2.5-0.5B-Instruct, Apache-2.0)을 따릅니다.

@@ -116,3 +116,25 @@ fn helper_reports_available_parallelism() {
     let n = thread_cap();
     assert!((1..=6).contains(&n), "{n}");
 }
+
+#[test]
+fn resident_pool_reuse_stays_bit_identical() {
+    // 상주 워커 풀을 여러 번 재사용해도(늦게 깨는 워커 포함) 결과가 비트 단위로 같아야 한다.
+    let m = model();
+    let name = "model.layers.1.mlp.gate_proj.weight";
+    let x: Vec<f32> = (0..m.cfg.hidden)
+        .map(|i| ((i * 7919) as f32 * 0.013).cos())
+        .collect();
+    let rows = m.t(name).unwrap().rows();
+    let mut seq = vec![0f32; rows];
+    m.matvec_with_threads(name, &x, &mut seq, 1).unwrap();
+    for round in 0..40 {
+        for n in [2usize, 3, 4, 6] {
+            let mut par = vec![0f32; rows];
+            m.matvec_with_threads(name, &x, &mut par, n).unwrap();
+            for (i, (a, b)) in seq.iter().zip(par.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "round {round} {name} row {i} threads {n}");
+            }
+        }
+    }
+}

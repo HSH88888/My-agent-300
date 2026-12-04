@@ -27,6 +27,7 @@ use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const MAGIC: [u8; 8] = *b"RMA300\x00\x01";
 pub const FORMAT_VERSION: u32 = 1;
@@ -421,16 +422,8 @@ impl Model {
             return Ok(());
         }
         let chunk = rows.div_ceil(n);
-        let buf: &[u8] = &self.buf;
-        std::thread::scope(|s| {
-            for (ci, chunk_out) in out[..rows].chunks_mut(chunk).enumerate() {
-                let lo = base + ci * chunk * rb;
-                s.spawn(move || {
-                    matvec_rows(buf, dtype, lo, rb, x, chunk_out);
-                });
-            }
-        });
-        Ok(())
+        // 행 구간을 상주 워커 풀에 맡긴다(호출마다 스레드를 만들지 않는다).
+        run_rows_pooled(&self.buf, dtype, base, rb, x, &mut out[..rows], chunk)
     }
 
     /// 1D 벡터 텐서를 f32로 (bias, norm weight). 없으면 에러.
@@ -501,6 +494,224 @@ fn matvec_rows(buf: &[u8], dtype: u8, base: usize, rb: usize, x: &[f32], out: &m
     for (i, slot) in out.iter_mut().enumerate() {
         let off = base + i * rb;
         *slot = dot_raw(dtype, &buf[off..off + rb], x);
+    }
+}
+
+// ------------------------------------------------------------- 상주 워커 풀
+//
+// matvec 한 번마다 `std::thread::scope` 로 스레드를 만들고 없애면, 토큰 하나에
+// 수십 번씩 부르는 디코딩에서 생성/해제 비용이 그대로 쌓인다. 그래서 프로세스당
+// 한 번만 워커 스레드를 띄워 두고(Condvar 로 재우기), 일감이 있으면 깨우는
+// “역할 분담” 방식으로 바꿨다. 작업 단위는 행 구간이고 각 워커가 커서를 하나씩
+// 가져가므로(work-stealing), 계산되는 행과 그 순서는 예전과 같다
+// → 행별 결과는 스레드 수와 관계없이 비트 단위로 동일하다.
+
+/// matvec 한 번의 일감을 기술하는 평범한 값(워커가 뮤텍스 안에서 복사해 간다).
+///
+/// 포인터는 주소(usize)로 담아 `Send`/`Sync` 를 만족시킨다. 디스패처는
+/// 모든 구간이 끝날 때까지(직접 대기) 반환하지 않으므로, 주소가 가리키는
+/// 버퍼·슬라이스의 수명은 작업 내내 유지된다. 각 구간은 서로 다른 출력
+/// 원소만 쓰므로 동시에 만져도 겹치지 않는다.
+#[derive(Clone, Copy)]
+struct RowJob {
+    buf: usize,
+    buflen: usize,
+    dtype: u8,
+    base: usize,
+    rb: usize,
+    rows: usize,
+    chunk: usize,
+    x: usize,
+    xlen: usize,
+    out: usize,
+}
+
+#[derive(Default)]
+struct PoolState {
+    job: Option<RowJob>,
+    /// 다음에 가져갈 구간 번호(워커들이 경쟁적으로 증가시킨다).
+    cursor: usize,
+    /// 끝난 구간 수.
+    done: usize,
+    nchunks: usize,
+    /// 일감이 바뀔 때마다 1씩 증가 — 워커가 헛깨기 없이 일감을 알아챈다.
+    epoch: u64,
+    /// 워커가 패닉했을 때 옮겨 두는 문자열.
+    panic: Option<String>,
+}
+
+struct Pool {
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+
+static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
+
+/// 프로세스당 한 번만 만드는 상주 풀. 만들지 못했으면 `None`(순차 실행으로 대체).
+fn pool() -> Option<Arc<Pool>> {
+    POOL.get_or_init(|| Pool::start(MAX_THREADS)).clone()
+}
+
+fn lock_state(p: &Pool) -> std::sync::MutexGuard<'_, PoolState> {
+    // 워커 패닉으로 뮤텍스가 독이 되어도 계속 쓸 수 있게 안쪽 값을 꺼낸다.
+    p.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Pool {
+    /// 워커를 `workers` 개 띄우고 풀을 만든다. 하나도 못 띄우면 `None`(순차 실행).
+    fn start(workers: usize) -> Option<Arc<Pool>> {
+        let pool = Arc::new(Pool {
+            state: Mutex::new(PoolState::default()),
+            cv: Condvar::new(),
+        });
+        let mut live = 0usize;
+        for i in 0..workers {
+            let shared = Arc::clone(&pool);
+            let spawned = std::thread::Builder::new()
+                .name(format!("rma-matvec-{i}"))
+                .stack_size(256 * 1024)
+                .spawn(move || worker_loop(&shared))
+                .is_ok();
+            if spawned {
+                live += 1;
+            }
+        }
+        if live == 0 {
+            return None;
+        }
+        Some(pool)
+    }
+}
+
+/// 워커 스레드 본체 — 일감(epoch 가 바뀔 때)을 기다렸다가 구간을 나눠 맡는다.
+fn worker_loop(pool: &Pool) {
+    let mut seen_epoch = 0u64;
+    loop {
+        let job: RowJob;
+        let my_epoch: u64;
+        {
+            let mut st = lock_state(pool);
+            loop {
+                if st.epoch != seen_epoch && st.job.is_some() {
+                    my_epoch = st.epoch;
+                    seen_epoch = st.epoch;
+                    job = st.job.expect("checked above");
+                    break;
+                }
+                st = pool.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        // 이 일감의 구간을 커서로 나눠 가진다. 남는 구간은 다른 워커가 가져간다.
+        loop {
+            let next = {
+                let mut st = lock_state(pool);
+                // 일감이 이미 끝나 다음 일감으로 바뀌었으면(늦게 깬 워커) 손대지 않는다.
+                if st.epoch != my_epoch || st.cursor >= st.nchunks {
+                    None
+                } else {
+                    let c = st.cursor;
+                    st.cursor += 1;
+                    Some(c)
+                }
+            };
+            let Some(ci) = next else { break };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_row_chunk(&job, ci);
+            }));
+            let mut st = lock_state(pool);
+            if let Err(e) = outcome {
+                if st.panic.is_none() {
+                    st.panic = Some(panic_text(&e));
+                }
+            }
+            if st.epoch == my_epoch {
+                st.done += 1;
+                if st.done >= st.nchunks {
+                    pool.cv.notify_all();
+                }
+            }
+        }
+    }
+}
+
+fn panic_text(e: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = e.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = e.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// 구간 `ci` 의 행을 계산한다. `matvec_rows` 와 같은 순서·같은 함수를 쓰므로 결과는 비트 단위로 같다.
+fn run_row_chunk(job: &RowJob, ci: usize) {
+    let lo = ci * job.chunk;
+    if lo >= job.rows {
+        return;
+    }
+    let hi = (lo + job.chunk).min(job.rows);
+    // SAFETY: 디스패처가 이 함수가 끝날 때까지 기다리고, 구간마다 출력 원소가 겹치지 않는다.
+    unsafe {
+        let buf = std::slice::from_raw_parts(job.buf as *const u8, job.buflen);
+        let x = std::slice::from_raw_parts(job.x as *const f32, job.xlen);
+        let out = std::slice::from_raw_parts_mut((job.out as *mut f32).add(lo), hi - lo);
+        matvec_rows(buf, job.dtype, job.base + lo * job.rb, job.rb, x, out);
+    }
+}
+
+/// 행 구간을 상주 풀에 맡기고 모두 끝날 때까지 기다린다.
+fn run_rows_pooled(
+    buf: &[u8],
+    dtype: u8,
+    base: usize,
+    rb: usize,
+    x: &[f32],
+    out: &mut [f32],
+    chunk: usize,
+) -> Result<()> {
+    let rows = out.len();
+    let nchunks = rows.div_ceil(chunk.max(1));
+    let Some(pool) = pool() else {
+        // 워커를 하나도 못 띄웠으면(예: 프로세스 스레드 한도) 순차로 돈다.
+        matvec_rows(buf, dtype, base, rb, x, out);
+        return Ok(());
+    };
+    let job = RowJob {
+        buf: buf.as_ptr() as usize,
+        buflen: buf.len(),
+        dtype,
+        base,
+        rb,
+        rows,
+        chunk,
+        x: x.as_ptr() as usize,
+        xlen: x.len(),
+        out: out.as_mut_ptr() as usize,
+    };
+    let mut st = lock_state(&pool);
+    // 앞선 일감이 남아 있으면 먼저 끝내 준다(정상 경로에서는 이미 끝나 있다).
+    while st.job.is_some() {
+        st = pool.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.job = Some(job);
+    st.cursor = 0;
+    st.done = 0;
+    st.nchunks = nchunks;
+    st.panic = None;
+    st.epoch = st.epoch.wrapping_add(1);
+    pool.cv.notify_all();
+    // 모든 구간이 끝날 때까지 기다린다 — 끝나기 전에 반환하면 워커가 해제된 메모리를 본다.
+    while st.done < nchunks {
+        st = pool.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.job = None;
+    let panicked = st.panic.take();
+    drop(st);
+    pool.cv.notify_all(); // 일감이 비었다고 기다리는 쪽(다음 디스패처)을 깨운다
+    match panicked {
+        Some(msg) => Err(Error::Format(format!("matvec worker panic: {msg}"))),
+        None => Ok(()),
     }
 }
 

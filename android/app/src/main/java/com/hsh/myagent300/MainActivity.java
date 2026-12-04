@@ -1,6 +1,7 @@
 package com.hsh.myagent300;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -9,6 +10,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.speech.RecognizerIntent;
 import android.text.InputType;
 import android.text.method.ScrollingMovementMethod;
 import android.view.Gravity;
@@ -29,6 +31,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -43,6 +46,7 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
 
     private static final int REQ_PICK_MODEL = 1001;
+    private static final int REQ_SPEECH = 1002;
     private static final int C_BG = Color.parseColor("#101418");
     private static final int C_CARD = Color.parseColor("#1B2229");
     private static final int C_ME = Color.parseColor("#2D4A6B");
@@ -67,6 +71,14 @@ public class MainActivity extends Activity {
     private Button brainBtn;
     private Button urlBtn;
     private Button cancelBtn;
+    private Button micBtn;
+    /** 음성 인식 창이 떠 있는 동안 true — 버튼을 두 번 눌러 창이 겹치지 않게 한다. */
+    private boolean listening;
+    /**
+     * 직전 응답의 토큰·속도 메타(예: {@code 14토큰 · 6.2 tok/s}). 상태줄 앞에 붙여
+     * 모델 크기·기억 수와 함께 보이게 한다. 스트리밍이 아닌 응답이면 빈 문자열.
+     */
+    private volatile String lastTurnMeta = "";
     /** 진행 중인 다운로드(없으면 null). 러스트가 계획·병합·검증을 맡고 이 객체는 전송만 한다. */
     private BrainFetcher fetcher;
     private LinearLayout tabBar;
@@ -193,6 +205,17 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         row.addView(input, ilp);
+
+        // 음성 입력 — 외부 라이브러리 없이 표준 RecognizerIntent 로 기기의 음성 인식 앱을 부른다.
+        micBtn = new Button(this);
+        micBtn.setText("🎤");
+        micBtn.setAllCaps(false);
+        micBtn.setContentDescription("음성으로 입력");
+        micBtn.setOnClickListener(x -> startVoiceInput());
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlp.setMargins(dp(6), 0, 0, 0);
+        row.addView(micBtn, mlp);
 
         Button send = new Button(this);
         send.setText("전송");
@@ -479,13 +502,15 @@ public class MainActivity extends Activity {
 
     private void send(String text) {
         addBubble(text, true);
-        status.setText(StreamBuffer.progress(0));
+        lastTurnMeta = "";
+        status.setText("답변 준비 중…");
         // AI 말풍선을 먼저 만들고, 토큰이 나오는 대로 여기에 이어 붙인다.
         final TextView aiBubble = addBubbleView("…", false);
         scrollChatToBottom();
         IntentRouter.Route route = IntentRouter.route(text);
         io.execute(() -> {
             String reply;
+            final StringBuilder metaOut = new StringBuilder();
             try {
                 if (!engine.isOpen()) {
                     reply = OfflineAgent.reply(text, engine.growth());
@@ -494,15 +519,20 @@ public class MainActivity extends Activity {
                 } else if (route.kind == IntentRouter.Kind.STOCK) {
                     reply = stockReply(IntentRouter.stockJsonFromText(text));
                 } else {
-                    reply = streamChat(text, aiBubble);
+                    reply = streamChat(text, aiBubble, metaOut);
                 }
             } catch (Throwable t) {
                 reply = "처리 중 문제가 생겼어요: " + t;
             }
             final String r = (reply == null || reply.isEmpty()) ? "…" : reply;
+            final String meta = metaOut.toString();
             ui.post(() -> {
                 // 최종 답으로 한 번 더 맞춘다(조각과 완성본이 다를 수 있음: trim 등)
                 aiBubble.setText(r);
+                if (!meta.isEmpty()) {
+                    lastTurnMeta = meta;
+                    addMetaLine(meta);
+                }
                 appendChatLine("AI\t" + r.replace('\n', ' '));
                 scrollChatToBottom();
                 refreshStatusAsync();
@@ -516,17 +546,18 @@ public class MainActivity extends Activity {
      *
      * @return 최종 답(문자열) 또는 오류 문구
      */
-    private String streamChat(String text, TextView bubble) {
+    private String streamChat(String text, TextView bubble, StringBuilder metaOut) {
         final StreamBuffer buf = new StreamBuffer();
+        buf.start();
         String js = engine.chatStream(text, new AgentEngine.TokenListener() {
             @Override
             public void onToken(String chunk) {
                 buf.append(chunk);
                 final String partial = buf.text();
-                final int n = buf.count();
                 ui.post(() -> {
                     bubble.setText(partial);
-                    status.setText(StreamBuffer.progress(n));
+                    // 생성 중: "답변 생성 중… (14토큰 · 6.2 tok/s)"
+                    status.setText(buf.progressLabel());
                     scrollChatToBottom();
                 });
             }
@@ -534,8 +565,47 @@ public class MainActivity extends Activity {
         if (js == null) {
             return "엔진이 열려 있지 않아요.";
         }
+        if (buf.count() > 0) {
+            // 생성 완료 후: "14토큰 · 6.2 tok/s" (말풍선 아래 메타 줄·상태줄에 쓴다)
+            metaOut.append(buf.summary());
+        }
         String reply = replyText(js);
         return (reply == null || reply.isEmpty()) ? buf.text() : reply;
+    }
+
+    /**
+     * 기기의 음성 인식 앱을 띄운다(외부 라이브러리 없이 표준 RecognizerIntent, 한국어 우선).
+     * 결과는 {@link #onActivityResult} 의 {@link #REQ_SPEECH} 에서 입력칸에 넣는다.
+     */
+    private void startVoiceInput() {
+        if (listening) {
+            Toast.makeText(this, "음성 인식이 이미 떠 있어요", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR");
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ko-KR");
+        i.putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false);
+        i.putExtra(RecognizerIntent.EXTRA_PROMPT, "말씀하세요 (한국어)");
+        try {
+            listening = true;
+            startActivityForResult(i, REQ_SPEECH);
+        } catch (ActivityNotFoundException e) {
+            listening = false;
+            noSpeechApp();
+        } catch (Throwable t) {
+            listening = false;
+            noSpeechApp();
+        }
+    }
+
+    /** 음성 인식 앱이 없는 기기 — 조용히 실패하지 않고 무엇을 하면 되는지 알린다. */
+    private void noSpeechApp() {
+        String msg = "음성 인식을 쓸 수 없어요 — Play 스토어에서 \"Google 음성 인식\"(또는 기기 음성 인식)을 설치하고 "
+                + "설정 › 앱 › 기본 앱 › 음성 인식 앱으로 지정해 주세요";
+        status.setText("🎤 " + msg);
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
     }
 
     private void scrollChatToBottom() {
@@ -594,6 +664,30 @@ public class MainActivity extends Activity {
             return "오류: " + JsonUtil.str(m, "error", "알 수 없음");
         }
         return json;
+    }
+
+    /** AI 말풍선 아래 작은 회색 줄 — 직전 응답의 토큰 수·속도와 모델 크기·기억 수. */
+    private void addMetaLine(String speed) {
+        String model = ModelStore.activePath(this);
+        String modelPart;
+        if (model.isEmpty()) {
+            modelPart = "모델 없음(기억 모드)";
+        } else {
+            File f = new File(model);
+            modelPart = f.getName() + " " + ModelStore.humanSize(f.length());
+        }
+        Map<String, Object> g = JsonUtil.parseObject(Prefs.lastGrowth(this));
+        long mem = JsonUtil.num(g, "current_memories", 0);
+        TextView t = new TextView(this);
+        t.setText(speed + " · " + modelPart + " · 기억 " + mem + "건");
+        t.setTextColor(C_DIM);
+        t.setTextSize(10);
+        t.setPadding(dp(14), 0, dp(12), dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.START;
+        lp.setMargins(0, 0, dp(48), dp(3));
+        chatList.addView(t, lp);
     }
 
     private void addBubble(String text, boolean me) {
@@ -687,7 +781,9 @@ public class MainActivity extends Activity {
             String model = ModelStore.activePath(this);
             String modelLine = model.isEmpty() ? "모델 없음(기억 모드)"
                     : "모델 " + new File(model).getName() + " · " + ModelStore.humanSize(new File(model).length());
-            String s = modelLine + " · 기억 " + mem + "건 · 엔진 " + AgentEngine.version();
+            String meta = lastTurnMeta;
+            String s = (meta.isEmpty() ? "" : meta + " · ")
+                    + modelLine + " · 기억 " + mem + "건 · 엔진 " + AgentEngine.version();
             ui.post(() -> {
                 status.setText(s);
                 updateModelCard();
@@ -889,6 +985,36 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SPEECH) {
+            listening = false;
+            if (resultCode == RESULT_OK && data != null) {
+                // 인식된 문장을 입력칸에 넣고 커서를 끝으로 — 사용자가 확인 후 전송한다.
+                ArrayList<String> results =
+                        data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                String said = "";
+                if (results != null) {
+                    for (String s : results) {
+                        if (s != null && !s.trim().isEmpty()) {
+                            said = s.trim();
+                            break;
+                        }
+                    }
+                }
+                if (said.isEmpty()) {
+                    status.setText("🎤 음성을 알아듣지 못했어요 — 다시 한 번 눌러 말씀해 주세요");
+                } else {
+                    String before = input.getText().toString();
+                    String merged = before.trim().isEmpty() ? said : before.trim() + " " + said;
+                    input.setText(merged);
+                    input.setSelection(merged.length());
+                    input.requestFocus();
+                    status.setText("🎤 \"" + said + "\" — 확인하고 전송을 눌러 주세요");
+                }
+            } else {
+                status.setText("🎤 음성 입력을 취소했어요");
+            }
+            return;
+        }
         if (requestCode == REQ_PICK_MODEL && resultCode == RESULT_OK && data != null) {
             Uri uri = data.getData();
             if (uri == null) {
