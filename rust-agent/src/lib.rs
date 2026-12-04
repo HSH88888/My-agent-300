@@ -6,6 +6,8 @@
 //! - [`model`]      : `.rma300` 포맷 로더, Decoder-only Transformer (RoPE/RMSNorm/GQA/SwiGLU/KV-Cache)
 //! - [`sampler`]    : temperature / top-k / top-p
 //! - [`memory`]     : 영구 기억 저장소 + BM25/바이그램 검색 + 성장 통계
+//! - [`profile`]    : 대화에서 배우는 이름·호칭·규칙 프로필(`profile.json`)
+//! - [`adapter`]    : 순수 러스트 LoRA 출력 어댑터(`adapter.rmalora`) 학습·저장·적용
 //! - [`naver_learn`]: 네이버 검색 HTML 수집/사실 추출/학습
 //! - [`tools`]      : 도구 디스패처 (외부 앱·CLI·JNI 공용 JSON 인터페이스)
 //! - [`stock_support`] : 주식 판단 서포트 (BUY/HOLD/SELL + 근거)
@@ -18,6 +20,8 @@ pub mod tokenizer;
 pub mod model;
 pub mod sampler;
 pub mod memory;
+pub mod profile;
+pub mod adapter;
 pub mod naver_learn;
 pub mod rng;
 pub mod tools;

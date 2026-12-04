@@ -19,10 +19,12 @@
 //! | `model.load` | path | `.rma300` 로드 |
 //! | `status` | — | 엔진 상태 |
 
+use crate::adapter::{Adapter, LearnConfig, ADAPTER_FILE, DEFAULT_RANK};
 use crate::json::Json;
 use crate::memory::{Entry, MemoryStore};
 use crate::model::{chatml_prompt, Model, Session};
 use crate::naver_learn::{self, learned_reply};
+use crate::profile::{self, AgentProfile, ProfileEvent};
 use crate::sampler::{sample, GenParams};
 use crate::stock_support::{self, StockContext};
 use crate::tokenizer::Utf8Stream;
@@ -49,11 +51,20 @@ pub struct Agent {
     pub max_seq: usize,
     pub model_path: Option<String>,
     pub system: String,
+    /// 대화에서 배운 이름·호칭·규칙(`profile.json`).
+    pub profile: AgentProfile,
+    /// 순수 러스트 LoRA 출력 어댑터(`adapter.rmalora`). 모델이 있을 때만 학습한다.
+    pub adapter: Option<Adapter>,
+    /// 어댑터 파일 경로(기억 저장소 디렉터리).
+    pub adapter_path: std::path::PathBuf,
 }
 
 impl Agent {
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Agent> {
         let store = MemoryStore::open(dir)?;
+        let adapter_path = store.dir.join(ADAPTER_FILE);
+        let profile = AgentProfile::load(&store.dir);
+        let adapter = Adapter::load(&adapter_path).ok();
         Ok(Agent {
             store,
             model: None,
@@ -62,6 +73,9 @@ impl Agent {
             max_seq: 512,
             model_path: None,
             system: DEFAULT_SYSTEM.to_string(),
+            profile,
+            adapter,
+            adapter_path,
         })
     }
 
@@ -74,6 +88,22 @@ impl Agent {
         cfg.set("q4", Json::Bool(m.dtype_default == crate::quant::DTYPE_Q4));
         // 모바일 메모리를 고려해 KV 캐시 상한을 1024 토큰으로 둔다
         self.max_seq = m.cfg.max_seq.min(1024);
+        // 어댑터는 모델 차원에 맞춰야 한다. 다른 모델의 어댑터는 .bak 으로 남기고 새로 시작.
+        let old_path = self.adapter.as_ref().and_then(|a| a.path.clone());
+        let mut ad = match self.adapter.take() {
+            Some(a) => a,
+            None => Adapter::new(DEFAULT_RANK, 0, 0, ""),
+        };
+        let replaced = ad.ensure_model(&m);
+        if replaced {
+            if let Some(p) = old_path {
+                if p.is_file() {
+                    let bak = p.with_extension("rmalora.bak");
+                    let _ = std::fs::rename(&p, bak);
+                }
+            }
+        }
+        self.adapter = Some(ad);
         self.model = Some(m);
         self.model_path = Some(path.to_string());
         Ok(cfg)
@@ -85,6 +115,17 @@ impl Agent {
         o.set("model_loaded", Json::Bool(self.model.is_some()));
         o.set("memories", Json::Num(self.store.len() as f64));
         o.set("engine", Json::Str("rma300 (pure rust, std only)".into()));
+        o.set("profile", self.profile.to_json());
+        if let Some(a) = &self.adapter {
+            let mut ad = Json::obj();
+            ad.set("rank", Json::Num(a.rank as f64));
+            ad.set("steps", Json::Num(a.steps as f64));
+            ad.set("trained_tokens", Json::Num(a.trained_tokens as f64));
+            ad.set("last_loss", Json::Num(a.last_loss as f64));
+            ad.set("bytes", Json::Num(a.file_bytes() as f64));
+            ad.set("path", Json::Str(self.adapter_path.display().to_string()));
+            o.set("adapter", ad);
+        }
         if let Some(m) = &self.model {
             o.set("model", m.cfg.to_json());
         }
@@ -95,13 +136,42 @@ impl Agent {
         o
     }
 
+    /// 성장 통계 + 어댑터(가중치 자기 개선) 상태.
     pub fn growth(&self) -> Json {
-        self.store.growth_json()
+        let mut o = self.store.growth_json();
+        let (rank, steps, tokens, loss, bytes) = match &self.adapter {
+            Some(a) => (
+                a.rank,
+                a.steps,
+                a.trained_tokens,
+                a.last_loss,
+                a.file_bytes(),
+            ),
+            None => (0, 0, 0, 0.0, 0),
+        };
+        o.set("adapter_rank", Json::Num(rank as f64));
+        o.set("adapter_steps", Json::Num(steps as f64));
+        o.set("adapter_trained_tokens", Json::Num(tokens as f64));
+        o.set("adapter_last_loss", Json::Num(loss as f64));
+        o.set("adapter_bytes", Json::Num(bytes as f64));
+        o.set(
+            "adapter_present",
+            Json::Bool(self.adapter_path.is_file() || steps > 0),
+        );
+        o.set("profile_summary", Json::Str(self.profile.one_line()));
+        o
     }
 
     // ------------------------------------------------------------- 대화
 
     pub fn chat(&mut self, user: &str) -> Result<ChatReply> {
+        // 1) 대화 속 이름·규칙 가르침은 모델 유무와 상관없이 바로 프로필에 반영한다.
+        if let Some(r) = self.handle_profile_event(user)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.handle_learn_request(user)? {
+            return Ok(r);
+        }
         let intent = detect_intent(user);
         match intent {
             Intent::NaverLearn { query } => {
@@ -159,6 +229,19 @@ impl Agent {
     /// 모델 경로는 생성 중간 텍스트를, 학습·기억·성장 같은 도구 경로는 완성된 답을 한 조각으로 넘긴다.
     /// 반환값은 `chat()` 과 같은 최종 결과이므로, UI 는 완료 시 이 값으로 한 번 더 맞추면 된다.
     pub fn chat_streaming<F: FnMut(&str)>(&mut self, user: &str, on_delta: &mut F) -> Result<ChatReply> {
+        // 프로필/학습 요청도 스트리밍 경로에서 같은 답을 보이도록 한 곳에서 처리한다.
+        if let Some(r) = self.handle_profile_event(user)? {
+            if !r.text.is_empty() {
+                on_delta(&r.text);
+            }
+            return Ok(r);
+        }
+        if let Some(r) = self.handle_learn_request(user)? {
+            if !r.text.is_empty() {
+                on_delta(&r.text);
+            }
+            return Ok(r);
+        }
         match detect_intent(user) {
             Intent::Chat => self.chat_plain_with(user, on_delta),
             _ => {
@@ -168,6 +251,194 @@ impl Agent {
                 }
                 Ok(r)
             }
+        }
+    }
+
+    // ------------------------------------------------------------- 프로필·가중치 학습
+
+    /// "너의 이름은 이제부터 ○○야", "이제부터 ~해", "~라고 기억해", "방금 틀렸어 ~라고 답해"
+    /// 를 프로필과 기억 DB 에 남기고, 모델이 있으면 어댑터 가중치도 함께 학습한다.
+    fn handle_profile_event(&mut self, user: &str) -> Result<Option<ChatReply>> {
+        let Some(ev) = profile::detect(user) else {
+            return Ok(None);
+        };
+        let (text, kind, title, facts, learn): (
+            String,
+            &str,
+            String,
+            Vec<String>,
+            Option<(String, String)>,
+        ) = match ev {
+            ProfileEvent::Name(name) => {
+                self.profile.set_agent_name(&name);
+                let text = profile::name_reply(&name);
+                (
+                    text.clone(),
+                    "profile",
+                    format!("에이전트 이름: {name}"),
+                    vec![format!("에이전트 이름은 {name}")],
+                    Some((user.to_string(), text)),
+                )
+            }
+            ProfileEvent::CallName(name) => {
+                self.profile.user_callname = name.clone();
+                let text = format!("알겠어요, 이제부터 {name}이라고 부를게요.");
+                (
+                    text.clone(),
+                    "profile",
+                    format!("사용자 호칭: {name}"),
+                    vec![format!("사용자를 {name}이라고 부른다")],
+                    Some((user.to_string(), text)),
+                )
+            }
+            ProfileEvent::UserName(name) => {
+                self.profile.user_name = name.clone();
+                let text = format!("알겠어요, {name}님이시군요. 기억할게요.");
+                (
+                    text.clone(),
+                    "profile",
+                    format!("사용자 이름: {name}"),
+                    vec![format!("사용자 이름은 {name}")],
+                    Some((user.to_string(), text)),
+                )
+            }
+            ProfileEvent::Rule(rule) => {
+                self.profile.add_rule(&rule);
+                let text = profile::rule_reply(&rule);
+                (
+                    text.clone(),
+                    "user",
+                    format!("사용자 규칙: {rule}"),
+                    vec![rule],
+                    Some((user.to_string(), text)),
+                )
+            }
+            ProfileEvent::Note(note) => {
+                self.profile.add_note(&note);
+                let text = format!("알겠어요, 기억할게요: {note}");
+                (
+                    text.clone(),
+                    "user",
+                    format!("사용자 기억: {note}"),
+                    vec![note],
+                    Some((user.to_string(), text)),
+                )
+            }
+            ProfileEvent::Correction { target } => {
+                let original = self
+                    .last_user_message()
+                    .unwrap_or_else(|| user.to_string());
+                self.store
+                    .add_feedback(&original, &target, "사용자 교정")?;
+                let text = format!("알겠어요. 다음부터는 \"{target}\"라고 답할게요.");
+                (
+                    text.clone(),
+                    "feedback",
+                    format!("교정: {target}"),
+                    vec![format!("\"{original}\" → \"{target}\"")],
+                    Some((original, target)),
+                )
+            }
+        };
+
+        // 보이는 곳: 프로필 파일 + 기억 DB
+        self.profile.save(&self.store.dir)?;
+        let entry = Entry {
+            id: String::new(),
+            ts: now_unix(),
+            kind: kind.to_string(),
+            query: title.clone(),
+            title,
+            url: String::new(),
+            summary: facts.first().cloned().unwrap_or_default(),
+            facts,
+            tags: vec![kind.to_string(), "auto".into(), "profile".into()],
+        };
+        let saved = self.store.add(entry)?;
+
+        // 보이지 않는 곳: 어댑터 가중치 1~몇 스텝 온라인 학습(모델이 있을 때만)
+        let mut text = text;
+        if let Some((prompt, target)) = learn {
+            if let Some(line) = self.train_adapter(&prompt, &target) {
+                text.push('\n');
+                text.push_str(&line);
+            }
+        }
+        self.push_history(user, &text);
+        Ok(Some(ChatReply {
+            text,
+            used_model: false,
+            memories_used: self.store.len().max(1),
+            intent: format!("profile:{kind}:{}", saved.id),
+        }))
+    }
+
+    /// "학습해", "기억해" 처럼 방금 대화를 가중치로 굳히라는 요청.
+    fn handle_learn_request(&mut self, user: &str) -> Result<Option<ChatReply>> {
+        let t = user.trim();
+        let low = t.to_lowercase();
+        let bare = ["학습해", "학습해줘", "학습해 줘", "기억해", "기억해줘", "기억해 줘", "방금 거 학습해", "이거 학습해"]
+            .iter()
+            .any(|k| low == *k);
+        if !bare {
+            return Ok(None);
+        }
+        let (Some(u), Some(a)) = (self.last_user_message(), self.last_assistant_message()) else {
+            return Ok(Some(ChatReply {
+                text: "학습할 대화가 아직 없어요. 먼저 이야기한 뒤 \"학습해\"라고 해 주세요.".into(),
+                used_model: false,
+                memories_used: self.store.len(),
+                intent: "learn_request".into(),
+            }));
+        };
+        let mut text = String::from("방금 대화를 학습했어요.");
+        if let Some(line) = self.train_adapter(&u, &a) {
+            text.push('\n');
+            text.push_str(&line);
+        }
+        Ok(Some(ChatReply {
+            text,
+            used_model: false,
+            memories_used: self.store.len(),
+            intent: "learn_request".into(),
+        }))
+    }
+
+    fn last_user_message(&self) -> Option<String> {
+        self.history
+            .iter()
+            .rev()
+            .find(|(is_user, _)| *is_user)
+            .map(|(_, s)| s.clone())
+    }
+
+    fn last_assistant_message(&self) -> Option<String> {
+        self.history
+            .iter()
+            .rev()
+            .find(|(is_user, _)| !*is_user)
+            .map(|(_, s)| s.clone())
+    }
+
+    /// 어댑터 가중치를 `prompt → target` 쌍으로 몇 스텝 학습하고 파일에 남긴다.
+    /// 모델이 없거나 학습이 실패하면 `None`(대화는 계속된다).
+    fn train_adapter(&mut self, prompt: &str, target: &str) -> Option<String> {
+        let model = self.model.as_ref()?;
+        let ad = self.adapter.as_mut()?;
+        let cfg = LearnConfig::default();
+        match ad.learn_pair(model, prompt, target, &cfg) {
+            Ok(rep) => {
+                let path = self.adapter_path.clone();
+                let saved = ad.save(&path).is_ok();
+                Some(format!(
+                    "🔧 가중치 어댑터 {}스텝 학습 · loss {:.3} → {:.3}{}",
+                    rep.steps,
+                    rep.loss_first,
+                    rep.loss_last,
+                    if saved { " · 저장됨" } else { " (저장 실패)" }
+                ))
+            }
+            Err(e) => Some(format!("🔧 어댑터 학습은 건너뛰었어요 ({e})")),
         }
     }
 
@@ -187,15 +458,18 @@ impl Agent {
             0
         };
         if let Some(model) = &self.model {
-            let system = if ctx.is_empty() {
-                self.system.clone()
-            } else {
-                format!("{}\n\n{}", self.system, ctx)
-            };
+            let system = self.build_system(&ctx);
             let prompt = chatml_prompt(Some(&system), &self.history, user);
             let params = self.params;
             let max_seq = self.max_seq.max(64);
-            let text = generate_streaming(model, &prompt, &params, max_seq, on_delta)?;
+            let text = generate_streaming_with_adapter(
+                model,
+                &prompt,
+                &params,
+                max_seq,
+                self.adapter.as_ref(),
+                on_delta,
+            )?;
             if !text.trim().is_empty() {
                 self.push_history(user, &text);
                 return Ok(ChatReply {
@@ -219,8 +493,20 @@ impl Agent {
         })
     }
 
-    fn push_history(&mut self, user: &str, reply: &str) {
-        self.history.push((true, user.to_string()));
+    /// 시스템 프롬프트 = 프로필(이름·규칙) → 기본 지시 → 검색된 기억.
+    /// 프로필은 반드시 맨 앞에 둔다(모델이 이름을 우선으로 보게).
+    fn build_system(&self, ctx: &str) -> String {
+        let mut s = self.profile.system_block();
+        s.push('\n');
+        s.push_str(&self.system);
+        if !ctx.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(ctx);
+        }
+        s
+    }
+
+    fn push_history(&mut self, user: &str, reply: &str) {        self.history.push((true, user.to_string()));
         self.history.push((false, reply.to_string()));
         if self.history.len() > 12 {
             let drop = self.history.len() - 12;
@@ -237,16 +523,34 @@ impl Agent {
         }
         if low.contains("안녕") || low.contains("반가") {
             return format!(
-                "안녕하세요. 마이 에이전트 300이에요. 지금 기억 {}건을 갖고 있어요.\n\
+                "안녕하세요. {}{} 지금 기억 {}건을 갖고 있어요.\n\
                  모델 파일(.rma300)을 연결하면 순수 러스트 엔진으로 대화하고, \
                  지금은 기억과 규칙으로 답할 수 있어요.",
+                self.profile.agent_name,
+                profile::ieyo(&self.profile.agent_name),
                 self.store.len()
             );
         }
+        // 이름을 물으면 프로필에 바뀐 이름으로 답한다(모델이 없어도).
+        let asks_name = (low.contains("이름")
+            && (low.contains("뭐") || low.contains("누구") || low.contains("무엇") || low.contains("어때")))
+            || low.contains("누구세요")
+            || low.contains("누구야")
+            || low.contains("네 이름")
+            || low.contains("너 이름");
+        if asks_name {
+            return format!(
+                "제 이름은 {}{}.",
+                self.profile.agent_name,
+                profile::ieyo(&self.profile.agent_name)
+            );
+        }
         if low.contains("누구") && (low.contains("너") || low.contains("당신")) {
-            return "저는 사용자 전용 로컬 에이전트 '마이 에이전트 300'이에요. \
-                    인터넷 없이 이 기기 안에서 기억을 찾아 답합니다."
-                    .into();
+            return format!(
+                "저는 사용자 전용 로컬 에이전트 '{}'{}요. 인터넷 없이 이 기기 안에서 기억을 찾아 답합니다.",
+                self.profile.agent_name,
+                profile::ieyo(&self.profile.agent_name)
+            );
         }
         if low.contains("기억") && (low.contains("몇") || low.contains("얼마") || low.contains("개수")) {
             return self.growth_text();
@@ -288,8 +592,18 @@ impl Agent {
     pub fn growth_text(&self) -> String {
         let g = self.growth();
         let n = |k: &str| g.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+        let loss = g
+            .get("adapter_last_loss")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let ab = n("adapter_bytes") as f64;
+        let ab_text = if ab >= 1024.0 * 1024.0 {
+            format!("{:.2}MB", ab / (1024.0 * 1024.0))
+        } else {
+            format!("{:.1}KB", ab / 1024.0)
+        };
         format!(
-            "성장 현황\n· 처음: 기억 {}건 / {}KB\n· 지금: 기억 {}건 / {:.1}KB\n· 증가: +{}건 / +{:.1}KB\n· 네이버 학습 {}건 · 폰 정보 {}건 · 교정 {}건",
+            "성장 현황\n· 처음: 기억 {}건 / {}KB\n· 지금: 기억 {}건 / {:.1}KB\n· 증가: +{}건 / +{:.1}KB\n· 네이버 학습 {}건 · 폰 정보 {}건 · 교정 {}건\n· 어댑터 학습 {}스텝 · 최근 loss {:.3} · 파일 {}",
             n("initial_memories"),
             n("initial_bytes") / 1024,
             n("current_memories"),
@@ -299,6 +613,9 @@ impl Agent {
             n("naver_learned_count"),
             n("device_facts_count"),
             n("self_corrections"),
+            n("adapter_steps"),
+            loss,
+            ab_text,
         )
     }
 
@@ -536,12 +853,25 @@ pub fn generate_streaming<F: FnMut(&str)>(
     max_seq: usize,
     on_delta: &mut F,
 ) -> Result<String> {
+    generate_streaming_with_adapter(model, prompt, p, max_seq, None, on_delta)
+}
+
+/// 스트리밍 생성 + (선택) LoRA 어댑터. `adapter` 가 있으면 매 토큰 로짓에 어댑터를 더한다.
+pub fn generate_streaming_with_adapter<F: FnMut(&str)>(
+    model: &Model,
+    prompt: &str,
+    p: &GenParams,
+    max_seq: usize,
+    adapter: Option<&Adapter>,
+    on_delta: &mut F,
+) -> Result<String> {
+    let max_seq = max_seq.min(model.cfg.max_seq.max(2)).max(2);
     let mut ids = model.tok.encode(prompt);
     let budget = max_seq.saturating_sub(p.max_new.min(max_seq / 2)).max(16);
     if ids.len() > budget {
         ids = ids[ids.len() - budget..].to_vec();
     }
-    let mut sess = Session::new(model, max_seq);
+    let mut sess = Session::with_adapter(model, max_seq, adapter);
     let mut logits: Vec<f32> = Vec::new();
     for &t in &ids {
         sess.forward_into(t, &mut logits)?;
@@ -641,22 +971,38 @@ pub fn detect_intent(text: &str) -> Intent {
 }
 
 /// "네이버에서 부산 날씨 검색해서 기억해 둬" → "부산 날씨"
+///
+/// "네이버에서 주식 검색해 줘" 처럼 `해 줘` 가 띄어 써 있어도 검색어만 남긴다.
+/// 마지막에 남은 군더더기(줘/해 줘/좀 …)는 낱말 단위로 한 번 더 걷어 낸다.
 pub fn extract_query(text: &str) -> String {
     let mut s = text.to_string();
     let drop = [
         "검색해서 기억해 둬", "검색해서 기억해줘", "검색해서 기억해", "검색해서 알려줘",
         "검색해서", "찾아서 기억해 둬", "찾아서 기억해줘", "찾아서 기억해", "찾아서",
         "네이버에서", "네이버에", "네이버로", "네이버", "인터넷에서", "인터넷으로", "인터넷",
-        "검색해 둬", "검색해줘", "검색해", "검색", "찾아봐", "찾아 줘", "알아봐 줘", "알아봐줘",
-        "알아봐", "조사해", "조사", "기억해 둬", "기억해줘", "기억해", "학습해", "저장해",
+        "검색해 주세요", "검색해 줘", "검색해 둬", "검색해줘", "검색해", "검색",
+        "찾아 주세요", "찾아 줘", "찾아봐", "찾아봐 줘",
+        "알아봐 주세요", "알아봐 줘", "알아봐줘", "알아봐",
+        "조사해 주세요", "조사해", "조사",
+        "기억해 둬", "기억해줘", "기억해", "학습해", "저장해",
         "좀", "다시", "빨리",
     ];
     for d in drop {
         s = s.replace(d, " ");
     }
-    let cleaned = s
-        .split_whitespace()
-        .collect::<Vec<_>>()
+    let mut parts: Vec<&str> = s.split_whitespace().collect();
+    // 남은 후행 조사/어미("줘", "해 줘" → "줘" …)를 낱말 단위로 제거
+    const TAIL: &[&str] = &[
+        "줘", "줘요", "주세요", "해줘", "해", "해요", "좀", "제발", "부탁해", "알려줘", "알려줘요",
+    ];
+    while let Some(last) = parts.last() {
+        if TAIL.contains(last) {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    let cleaned = parts
         .join(" ")
         .trim_matches(|c: char| c.is_whitespace() || c == ',' || c == '?' || c == '.' || c == '!')
         .to_string();
@@ -702,6 +1048,114 @@ mod tests {
     fn extract_query_variants() {
         assert_eq!(extract_query("네이버에 업비트 수수료 검색해줘"), "업비트 수수료");
         assert_eq!(extract_query("인터넷에서 고양이 사료 찾아봐"), "고양이 사료");
+        // v1.0.4: "검색해 줘" 가 띄어 써 있어도 "주식 줘" 로 잘리지 않는다
+        assert_eq!(extract_query("네이버에서 주식 검색해 줘"), "주식");
+        assert_eq!(extract_query("네이버에서 주식 검색해 주세요"), "주식");
+        assert_eq!(
+            detect_intent("네이버에서 주식 검색해 줘"),
+            Intent::NaverLearn {
+                query: "주식".into()
+            }
+        );
+    }
+
+    #[test]
+    fn name_change_is_learned_into_profile_and_adapter() {
+        let d = tmpdir("profile-learn");
+        let mut a = Agent::open(&d).unwrap();
+        a.load_model("tests/fixtures/tiny.rma300").unwrap();
+
+        let r = a.chat("이제부터 귀요미야").unwrap();
+        assert!(r.text.contains("내 이름은 귀요미야"), "{}", r.text);
+        assert_eq!(a.profile.agent_name, "귀요미");
+        // 프로필은 파일에 남아 다시 열어도 유지된다
+        let reopened = Agent::open(&d).unwrap();
+        assert_eq!(reopened.profile.agent_name, "귀요미");
+        // 시스템 프롬프트 맨 앞에 바뀐 이름이 들어간다
+        let sys = a.build_system("");
+        assert!(
+            sys.starts_with("당신의 이름은 \"귀요미\"입니다."),
+            "{sys}"
+        );
+        // 기억 DB 에도 남는다
+        assert_eq!(a.store.count_kind("profile"), 1);
+
+        // 어댑터 가중치도 실제로 학습·저장된다
+        let g = a.growth();
+        assert!(
+            g.get("adapter_steps").unwrap().as_i64().unwrap() > 0,
+            "adapter_steps"
+        );
+        assert!(d.join(crate::adapter::ADAPTER_FILE).is_file());
+        let steps1 = g.get("adapter_steps").unwrap().as_i64().unwrap();
+
+        // 두 번째 이름 변경은 스텝이 더 쌓인다
+        let r2 = a.chat("이제부터 토리야").unwrap();
+        assert!(r2.text.contains("토리"), "{}", r2.text);
+        let steps2 = a
+            .growth()
+            .get("adapter_steps")
+            .unwrap()
+            .as_i64()
+            .unwrap();
+        assert!(steps2 > steps1, "{steps1} → {steps2}");
+        assert!(a.growth_text().contains("어댑터 학습"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn name_question_answers_with_changed_name_without_model() {
+        let d = tmpdir("profile-name");
+        {
+            let mut a = Agent::open(&d).unwrap();
+            let r = a.chat("너의 이름은 이제부터 귀요미야").unwrap();
+            assert!(r.text.starts_with("알겠어! 이제부터 내 이름은 귀요미야."), "{}", r.text);
+        }
+        let mut a = Agent::open(&d).unwrap();
+        let r = a.chat("너 이름이 뭐니").unwrap();
+        assert!(!r.used_model);
+        assert!(r.text.contains("귀요미"), "{}", r.text);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rule_is_stored_and_injected() {
+        let d = tmpdir("profile-rule");
+        let mut a = Agent::open(&d).unwrap();
+        let r = a.chat("이제부터 반말로 해").unwrap();
+        assert!(r.text.contains("반말로 해"), "{}", r.text);
+        let reopened = Agent::open(&d).unwrap();
+        assert!(reopened
+            .profile
+            .style_rules
+            .iter()
+            .any(|x| x.contains("반말로 해")));
+        assert!(reopened.build_system("").contains("[사용자 규칙]"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn correction_records_feedback_and_trains_adapter() {
+        let d = tmpdir("profile-correction");
+        let mut a = Agent::open(&d).unwrap();
+        a.load_model("tests/fixtures/tiny.rma300").unwrap();
+        // 직전 사용자 발화가 있어야 교정 대상이 잡힌다
+        a.history.push((true, "강아지 영어로 뭐야?".into()));
+        a.history.push((false, "cat".into()));
+        let r = a
+            .chat("방금 틀렸어, 'dog'라고 답해")
+            .unwrap();
+        assert!(r.text.contains("dog"), "{}", r.text);
+        assert_eq!(a.store.feedback().len(), 1);
+        assert!(a.store.feedback()[0].correction == "dog");
+        assert!(a
+            .growth()
+            .get("adapter_steps")
+            .unwrap()
+            .as_i64()
+            .unwrap()
+            > 0);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

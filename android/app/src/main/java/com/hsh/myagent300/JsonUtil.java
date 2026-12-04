@@ -73,6 +73,25 @@ public final class JsonUtil {
         return def;
     }
 
+    /** 소수 값을 그대로 읽는다(예: 어댑터 loss). */
+    public static double dbl(Map<String, Object> m, String key, double def) {
+        if (m == null) {
+            return def;
+        }
+        Object v = m.get(key);
+        if (v instanceof Number) {
+            return ((Number) v).doubleValue();
+        }
+        if (v instanceof String) {
+            try {
+                return Double.parseDouble((String) v);
+            } catch (NumberFormatException e) {
+                return def;
+            }
+        }
+        return def;
+    }
+
     @SuppressWarnings("unchecked")
     public static List<Map<String, Object>> list(Map<String, Object> m, String key) {
         List<Map<String, Object>> out = new ArrayList<>();

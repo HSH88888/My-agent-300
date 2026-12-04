@@ -63,6 +63,25 @@ public class GrowthFormatterUnitTest {
     }
 
     @Test
+    public void dashboardShowsAdapterTraining() {
+        Map<String, Object> g = sample();
+        g.put("adapter_steps", 12.0);
+        g.put("adapter_bytes", 2.5 * 1024 * 1024);
+        g.put("adapter_last_loss", 1.234);
+        g.put("adapter_rank", 4.0);
+        g.put("adapter_trained_tokens", 36.0);
+        g.put("profile_summary", "이름: 귀요미 · 규칙 1개");
+        String d = GrowthFormatter.dashboard(g);
+        assertTrue(d, d.contains("가중치 어댑터"));
+        assertTrue(d, d.contains("12스텝"));
+        assertTrue(d, d.contains("loss 1.234"));
+        assertTrue(d, d.contains("rank 4"));
+        assertTrue(d, d.contains("이름: 귀요미"));
+        // 학습 전에는 0스텝 안내가 보인다
+        assertTrue(GrowthFormatter.dashboard(sample()).contains("아직 학습 전"));
+    }
+
+    @Test
     public void dashboardWithoutData() {
         String d = GrowthFormatter.dashboard(new HashMap<>());
         assertTrue(d.contains("성장 데이터가 없어요"));

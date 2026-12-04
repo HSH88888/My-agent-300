@@ -8,7 +8,7 @@
   도구 디스패처 + 주식 판단 서포트 + C ABI/JNI
 - `scripts/convert_qwen_to_rma.py` — `Qwen/Qwen2.5-0.5B-Instruct` → `.rma300`(INT4, **282MB**)
 - `android/` — arm64-v8a JNI `.so` 를 붙인 최소 안드로이드 앱(대화 / 성장 대시보드 / 기억 / 설정,
-  외부 앱 연동 브리지). APK **1.8MB** (모델 파일은 APK 에 넣지 않음)
+  외부 앱 연동 브리지). APK **1.9MB** (모델 파일은 APK 에 넣지 않음)
 
 ```
 사용자 ──▶ Android 앱 ──(JNI)──▶ 순수 러스트 엔진 ──▶ .rma300 (Q4, 282MB)
@@ -25,7 +25,7 @@
 ```bash
 # 빌드 & 테스트 (외부 크레이트 0개, 오프라인 빌드 가능)
 cd rust-agent
-cargo test                 # 83개 테스트
+cargo test                 # 97개 테스트
 cargo build --release      # agent-cli + librma300.{so,a}
 
 # 모델 변환 (약 282MB .rma300 생성, torch/safetensors 불필요 — numpy 만 사용)
@@ -167,8 +167,10 @@ rust-agent/target/release/agent-cli learn-html ./data "업비트 수수료" page
 
 | 파일 | 내용 |
 |------|------|
-| `knowledge.jsonl` | 한 줄 = 한 기억(`id, ts, kind(naver/device/…), query, title, url, summary, facts[], tags[]`) |
+| `knowledge.jsonl` | 한 줄 = 한 기억(`id, ts, kind(naver/device/user/…), query, title, url, summary, facts[], tags[]`) |
 | `feedback.jsonl` | 사용자 교정 기록(자기 개선 로그) |
+| `profile.json` | 대화에서 배운 에이전트 이름·사용자 호칭·규칙(`agent_name`, `user_callname`, `style_rules[]`, `notes[]`) |
+| `adapter.rmalora` | 순수 러스트 LoRA 출력 어댑터(rank-4 `A`·`B`, 스텝 수·최근 loss). 없으면 본체만으로 동작 |
 | `growth.json` | 첫 실행 시점의 기준치 + 성장 타임라인 |
 
 - **검색**: BM25(토큰) + 문자 바이그램 Dice 유사도 혼합. 한국어는 형태소 분석기 없이 음절 바이그램으로
@@ -176,7 +178,8 @@ rust-agent/target/release/agent-cli learn-html ./data "업비트 수수료" page
 - **프롬프트 주입**: 관련 기억과 교정 lessons 를 시스템 프롬프트에 넣어 답변 근거로 씁니다.
 - **자기 개선**: `agent-cli feedback ./data "보고서" "리포트"` → 이후 `[교정/학습]` 블록에 반영.
 - **성장 통계** (`growth_json`): `initial_bytes`, `current_bytes`, `total_memories`,
-  `naver_learned_count`, `self_corrections`, `device_facts_count`, `growth_history[]`(타임스탬프).
+  `naver_learned_count`, `self_corrections`, `device_facts_count`, `growth_history[]`(타임스탬프),
+  `adapter_steps`, `adapter_bytes`, `adapter_last_loss`, `adapter_rank`, `adapter_trained_tokens`, `profile_summary`.
 
 ```bash
 agent-cli chat    ./data --model models/model.rma300   # 대화 REPL
@@ -231,7 +234,7 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
 # 2) 테스트 & APK
 ./gradlew testDebugUnitTest
 ./gradlew assembleDebug
-# 결과: app/build/outputs/apk/debug/app-debug.apk  (약 1.8MB)
+# 결과: app/build/outputs/apk/debug/app-debug.apk  (약 1.9MB)
 ```
 
 - 의존성: **AndroidX/Kotlin 없음**(표준 Java + `com.android.application` 만) → APK 슬림, 빌드 빠름.
@@ -287,6 +290,39 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
   모든 플랫폼에서 도는 레인 순서 에뮬레이션 테스트 + aarch64에서 도는 `neon_matches_scalar_reference` 로 확인합니다.
 - `aarch64-linux-android` 릴리스 크로스 빌드(`build-native.sh`)로 컴파일·링크하며, 생성된 코드에
   `fmla`/`ld1`/`ushll`/`scvtf` 등 NEON 명령이 실제로 들어가는 것을 확인했습니다.
+
+### 대화 속 이름·규칙 학습 + LoRA 어댑터 (v1.0.4)
+
+**1) 프로필 자동 학습 (`rust-agent/src/profile.rs`)**
+
+- 대화 한 줄에서 아래 가르침을 찾아 `profile.json` 에 즉시 저장하고, 같은 내용을 기억 DB(`knowledge.jsonl`, kind `profile`/`user`)에도 남깁니다.
+  - `"너의 이름은 이제부터 귀요미야"`, `"네 이름은 토리"`, `"이름을 봇으로 변경해"`, `"이제부터 귀요미야"` → `agent_name`
+  - `"나를 사장님이라고 불러"` → `user_callname`, `"내 이름은 황길동"` → `user_name`
+  - `"이제부터 반말로 해"`, `"다음부턴 짧게 답해"` → `style_rules[]`
+  - `"내 취미는 낚시라고 기억해"` → `notes[]`
+  - `"방금 틀렸어, 'dog'라고 답해"` → `feedback.jsonl` 교정 기록
+- 이름 변경에는 모델 없이도 즉시 확인 응답을 돌려줍니다: `알겠어! 이제부터 내 이름은 귀요미야.`
+- 추론할 때 시스템 프롬프트 **맨 앞**에 `당신의 이름은 "<agent_name>"입니다.` 와 `[사용자 규칙]`/`[사용자가 기억해 달라고 한 것]` 이 들어가므로, 이후 `"너 이름이 뭐니"` 질문에도 바뀐 이름으로 답합니다(모델이 없으면 규칙 모드가 프로필에서 바로 답합니다).
+- 질문(`"네 이름은 뭐야?"`, `"이름이 뭐야"`)은 이름 변경으로 오인하지 않습니다(단위 테스트 포함).
+
+**2) 순수 러스트 온디바이스 LoRA (`rust-agent/src/adapter.rs`)**
+
+- `.rma300` 본체는 읽기 전용으로 두고, 마지막 은닉 상태 `h`(hidden) → `A`(rank×hidden) → `B`(vocab×rank) 출력을 `lm_head` 로짓에 더합니다: `logits += scale · B(A·h)`.
+- `B` 를 0으로 시작하므로 학습 전에는 본체 출력과 **비트 단위로 같고**, 파일에는 달라진 `A`·`B` 만 남습니다(rank 4, 268MB 모델 기준 약 2.4MB).
+- `Adapter::learn_pair(prompt, target)`: 실제 모델 forward 로 타깃 토큰 위치의 hidden state 와 베이스 로짓을 모은 뒤(본체 고정), cross-entropy `p − onehot` 그래디언트로 `A`·`B` 를 AdamW(그래디언트 클리핑 포함)로 갱신합니다. 스텝 수는 에폭×타깃 토큰(기본 8×최대 12)입니다.
+- 이름·규칙·교정을 가르치면 `profile` 저장과 **같은 호출에서** 어댑터 학습이 돌고 `adapter.rmalora` 에 저장됩니다. `"학습해"`/`"기억해"` 는 직전 대화 쌍을 학습합니다. 응답 끝에 `🔧 가중치 어댑터 96스텝 학습 · loss 8.047 → 3.989 · 저장됨` 처럼 결과가 붙습니다.
+- 성장 JSON·성장 탭에 `어댑터 학습 N스텝 · 최근 loss · 파일 크기 · rank · 학습 토큰` 이 표시됩니다.
+- 실제 모델의 hidden·vocab 차원이 바뀌면(다른 `.rma300`) 기존 어댑터는 `adapter.rmalora.bak` 으로 남기고 새로 시작합니다.
+
+**3) 네이버 검색어 파싱**
+
+- `"네이버에서 주식 검색해 줘"` 가 `"주식 줘"` 로 잘리지 않도록 `검색해 줘`·`검색해 주세요`·`찾아 주세요` 를 먼저 지우고, 남은 후행 조사/어미(`줘`, `해`, `해요`, `좀` …)를 낱말 단위로 한 번 더 걷어 냅니다. 러스트(`tools::extract_query`)와 앱(`IntentRouter.extractQuery`) 규칙을 같게 유지했습니다.
+
+**4) `tok/s` 메타 줄**
+
+- 완료된 AI 말풍선 아래 메타 줄을 **항상** 남깁니다. 모델 없이 기억 모드로 답했거나 학습·성장 안내일 때도 `모델 없음(기억 모드) · 기억 N건` 이 보입니다.
+- 토큰·속도는 실제 모델이 생성한 응답(`used_model:true`)에만 셉니다. 기억 모드의 한 조각 응답을 `1토큰 · 0.0 tok/s` 로 표시하던 오해를 없앴습니다.
+- 메타 줄을 `chat.log` 에 함께 저장해, 앱을 다시 열어 대화 기록을 복원해도 말풍선 아래에 그대로 나타납니다.
 
 ### 실시간 스트리밍 · 멀티코어 추론 (v1.0.2)
 "생각 중…"에서 멈춘 것처럼 보이던 문제를 두 갈래로 고쳤습니다.
@@ -395,9 +431,9 @@ rma_string_free(r);
 
 | 항목 | 결과 |
 |------|------|
-| `cargo test` | **83개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성·스트리밍 조각·UTF-8 스트림 + NEON 레인 순서) |
-| `./gradlew testDebugUnitTest` | **46개 통과** (의도 라우팅, 성장 포맷, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
-| `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.8MB**(1,887,205바이트, versionCode 4 / 1.0.3), `lib/arm64-v8a/librma_agent.so`(982,472바이트) 포함 |
+| `cargo test` | **97개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성·스트리밍 조각·UTF-8 스트림 + NEON 레인 순서 + **프로필 이름/규칙 학습·LoRA 어댑터 학습/저장/재로드·검색어 파싱**) |
+| `./gradlew testDebugUnitTest` | **48개 통과** (의도 라우팅·검색어 파싱, 성장 포맷·어댑터 표시, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
+| `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.9MB**(1,951,573바이트, versionCode 5 / 1.0.4), `lib/arm64-v8a/librma_agent.so`(1,046,840바이트) 포함 |
 | 실제 모델 변환 | Qwen2.5-0.5B-Instruct 988MB bf16 → **281.9MB** `.rma300` (67초) |
 | 실제 모델 추론 (PC) | 영어/한국어 ChatML 생성 정상 — 575 → **112 ms/토큰** (2코어, v1.0.2) |
 | JNI 경계 (호스트 JVM) | open/chat/learnHtml/growth/memory/stock/feedback/deviceFacts 정상 + **nativeChatStream 72조각 콜백**, 콜백이 예외를 던져도 엔진은 최종 JSON 반환 |

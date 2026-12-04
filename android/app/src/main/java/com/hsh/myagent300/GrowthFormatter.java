@@ -76,6 +76,25 @@ public final class GrowthFormatter {
         sb.append("🧠 쌓인 지식\n");
         sb.append("  네이버 학습 ").append(naver).append("건 · 폰 정보 ").append(device)
                 .append("건 · 교정 ").append(corr).append("건\n");
+        // 가중치 자기 개선(LoRA 어댑터) 현황 — 학습 전에는 0스텝으로 보인다.
+        long steps = JsonUtil.num(g, "adapter_steps", 0);
+        long aBytes = JsonUtil.num(g, "adapter_bytes", 0);
+        double loss = JsonUtil.dbl(g, "adapter_last_loss", 0.0);
+        long rank = JsonUtil.num(g, "adapter_rank", 0);
+        long tokens = JsonUtil.num(g, "adapter_trained_tokens", 0);
+        sb.append("🔧 가중치 어댑터(LoRA)\n");
+        if (steps > 0 || aBytes > 0) {
+            sb.append("  학습 ").append(steps).append("스텝 · 최근 loss ")
+                    .append(String.format(Locale.KOREA, "%.3f", loss));
+            sb.append(" · 파일 ").append(humanBytes(aBytes));
+            sb.append("\n  rank ").append(rank).append(" · 학습 토큰 ").append(tokens).append("개\n");
+        } else {
+            sb.append("  아직 학습 전이에요. 이름·규칙을 가르치면 자동으로 쌓입니다.\n");
+        }
+        String prof = JsonUtil.str(g, "profile_summary", "");
+        if (!prof.isEmpty()) {
+            sb.append("👤 프로필\n  ").append(prof).append('\n');
+        }
         return sb.toString();
     }
 

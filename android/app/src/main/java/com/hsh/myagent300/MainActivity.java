@@ -526,14 +526,15 @@ public class MainActivity extends Activity {
             }
             final String r = (reply == null || reply.isEmpty()) ? "…" : reply;
             final String meta = metaOut.toString();
+            final String metaText = metaLineText(meta);
             ui.post(() -> {
                 // 최종 답으로 한 번 더 맞춘다(조각과 완성본이 다를 수 있음: trim 등)
                 aiBubble.setText(r);
-                if (!meta.isEmpty()) {
-                    lastTurnMeta = meta;
-                    addMetaLine(meta);
-                }
-                appendChatLine("AI\t" + r.replace('\n', ' '));
+                // 완료된 AI 말풍선 아래에는 항상 회색 메타 줄을 남긴다.
+                // (모델 없이 기억 모드로 답했거나 학습/성장 안내일 때도 모델·기억 수는 보인다)
+                lastTurnMeta = meta;
+                addMetaLine(metaText);
+                appendChatLine("AI\t" + r.replace('\n', ' ') + "\t" + metaText);
                 scrollChatToBottom();
                 refreshStatusAsync();
                 refreshGrowthAsync();
@@ -567,7 +568,12 @@ public class MainActivity extends Activity {
         }
         if (buf.count() > 0) {
             // 생성 완료 후: "14토큰 · 6.2 tok/s" (말풍선 아래 메타 줄·상태줄에 쓴다)
-            metaOut.append(buf.summary());
+            // 실제 모델이 생성한 경우에만 토큰·속도를 센다. 기억/규칙 모드의 한 조각짜리
+            // 응답을 "1토큰" 으로 표시하면 잘못된 수치가 된다.
+            boolean usedModel = JsonUtil.bool(JsonUtil.parseObject(js), "used_model", false);
+            if (usedModel) {
+                metaOut.append(buf.summary());
+            }
         }
         String reply = replyText(js);
         return (reply == null || reply.isEmpty()) ? buf.text() : reply;
@@ -666,8 +672,8 @@ public class MainActivity extends Activity {
         return json;
     }
 
-    /** AI 말풍선 아래 작은 회색 줄 — 직전 응답의 토큰 수·속도와 모델 크기·기억 수. */
-    private void addMetaLine(String speed) {
+    /** AI 말풍선 아래 작은 회색 줄에 넣을 전체 문구. 속도가 없어도 모델·기억 수는 남긴다. */
+    private String metaLineText(String speed) {
         String model = ModelStore.activePath(this);
         String modelPart;
         if (model.isEmpty()) {
@@ -678,10 +684,28 @@ public class MainActivity extends Activity {
         }
         Map<String, Object> g = JsonUtil.parseObject(Prefs.lastGrowth(this));
         long mem = JsonUtil.num(g, "current_memories", 0);
+        long adapterSteps = JsonUtil.num(g, "adapter_steps", 0);
+        StringBuilder sb = new StringBuilder();
+        if (speed != null && !speed.isEmpty()) {
+            sb.append(speed).append(" · ");
+        }
+        sb.append(modelPart).append(" · 기억 ").append(mem).append("건");
+        if (adapterSteps > 0) {
+            sb.append(" · 어댑터 ").append(adapterSteps).append("스텝");
+        }
+        return sb.toString();
+    }
+
+    /** 완성된 AI 말풍선 아래 작은 회색 메타 줄. */
+    private void addMetaLine(String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
         TextView t = new TextView(this);
-        t.setText(speed + " · " + modelPart + " · 기억 " + mem + "건");
+        t.setText(text);
         t.setTextColor(C_DIM);
         t.setTextSize(10);
+        t.setVisibility(View.VISIBLE);
         t.setPadding(dp(14), 0, dp(12), dp(4));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -743,9 +767,13 @@ public class MainActivity extends Activity {
             }
             int from = Math.max(0, lines.size() - 20);
             for (int i = from; i < lines.size(); i++) {
-                String[] parts = lines.get(i).split("\t", 3);
+                String[] parts = lines.get(i).split("\t", 4);
                 if (parts.length >= 3) {
                     addBubbleSilent(parts[2], "나".equals(parts[1]));
+                    // 저장된 메타 줄도 되살린다(예전 기록은 3칸이라 없을 수 있다)
+                    if (parts.length >= 4 && !parts[3].isEmpty()) {
+                        addMetaLine(parts[3]);
+                    }
                 }
             }
         } catch (Throwable ignored) {

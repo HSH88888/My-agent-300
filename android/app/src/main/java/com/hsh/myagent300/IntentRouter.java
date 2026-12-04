@@ -47,9 +47,17 @@ public final class IntentRouter {
         "검색해서 기억해 둬", "검색해서 기억해줘", "검색해서 기억해", "검색해서 알려줘",
         "검색해서", "찾아서 기억해 둬", "찾아서 기억해줘", "찾아서 기억해", "찾아서",
         "네이버에서", "네이버에", "네이버로", "네이버", "인터넷에서", "인터넷으로", "인터넷",
-        "검색해 둬", "검색해줘", "검색해", "검색", "찾아봐", "찾아 줘", "알아봐 줘", "알아봐줘",
-        "알아봐", "조사해", "조사", "기억해 둬", "기억해줘", "기억해", "학습해", "저장해",
+        "검색해 주세요", "검색해 줘", "검색해 둬", "검색해줘", "검색해", "검색",
+        "찾아 주세요", "찾아 줘", "찾아봐 줘", "찾아봐",
+        "알아봐 주세요", "알아봐 줘", "알아봐줘", "알아봐",
+        "조사해 주세요", "조사해", "조사",
+        "기억해 둬", "기억해줘", "기억해", "학습해", "저장해",
         "좀", "다시", "빨리"
+    };
+
+    /** 검색어 끝에 남기 쉬운 군더더기(후행 조사/어미) — 낱말 단위로 걷어 낸다. */
+    private static final String[] TAIL_WORDS = {
+        "줘", "줘요", "주세요", "해줘", "해", "해요", "좀", "제발", "부탁해", "알려줘", "알려줘요"
     };
 
     private IntentRouter() {
@@ -90,7 +98,8 @@ public final class IntentRouter {
         return new Route(Kind.CHAT, "", "");
     }
 
-    /** "네이버에서 부산 날씨 검색해서 기억해 둬" → "부산 날씨" */
+    /** "네이버에서 부산 날씨 검색해서 기억해 둬" → "부산 날씨"
+     *  "네이버에서 주식 검색해 줘" → "주식" ("주식 줘" 로 잘리지 않게) */
     public static String extractQuery(String text) {
         if (text == null) {
             return "";
@@ -101,7 +110,32 @@ public final class IntentRouter {
         }
         s = s.replaceAll("\\s+", " ").trim();
         s = s.replaceAll("^[,?!.]+|[,?!.]+$", "").trim();
-        return s.isEmpty() ? text.trim() : s;
+        String[] parts = s.isEmpty() ? new String[0] : s.split("\\s+");
+        int end = parts.length;
+        while (end > 0) {
+            boolean tail = false;
+            for (String w : TAIL_WORDS) {
+                if (parts[end - 1].equals(w)) {
+                    tail = true;
+                    break;
+                }
+            }
+            if (!tail) {
+                break;
+            }
+            end--;
+        }
+        if (end == 0) {
+            return text.trim();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < end; i++) {
+            if (i > 0) {
+                sb.append(' ');
+            }
+            sb.append(parts[i]);
+        }
+        return sb.toString();
     }
 
     /** "기억에서 m-123-4 지워줘" → "m-123-4" */

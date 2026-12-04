@@ -719,6 +719,8 @@ fn run_rows_pooled(
 
 pub struct Session<'m> {
     pub model: &'m Model,
+    /// 있으면 `lm_head` 로짓에 LoRA 어댑터 출력을 더한다(본체는 그대로).
+    adapter: Option<&'m crate::adapter::Adapter>,
     max_seq: usize,
     kcache: Vec<f32>,
     vcache: Vec<f32>,
@@ -759,12 +761,22 @@ fn silu(x: f32) -> f32 {
 
 impl<'m> Session<'m> {
     pub fn new(model: &'m Model, max_seq: usize) -> Session<'m> {
+        Session::with_adapter(model, max_seq, None)
+    }
+
+    /// 어댑터를 붙인 세션. 학습된 `adapter.rmalora` 를 추론에 반영할 때 쓴다.
+    pub fn with_adapter(
+        model: &'m Model,
+        max_seq: usize,
+        adapter: Option<&'m crate::adapter::Adapter>,
+    ) -> Session<'m> {
         let max_seq = max_seq.min(model.cfg.max_seq.max(1));
         let cfg = &model.cfg;
         let kv_dim = cfg.kv_dim();
         let half = cfg.head_dim / 2;
         Session {
             model,
+            adapter,
             max_seq,
             kcache: vec![0f32; cfg.n_layers * max_seq * kv_dim],
             vcache: vec![0f32; cfg.n_layers * max_seq * kv_dim],
@@ -794,6 +806,12 @@ impl<'m> Session<'m> {
 
     pub fn kv_bytes(&self) -> usize {
         (self.kcache.len() + self.vcache.len()) * 4
+    }
+
+    /// 마지막 `forward` 가 남긴 최종 정규화 은닉 상태(hidden).
+    /// 어댑터 학습이 이 값을 입력으로 쓴다.
+    pub fn last_hidden(&self) -> &[f32] {
+        &self.h[..self.model.cfg.hidden.min(self.h.len())]
     }
 
     fn rope(&mut self, pos: usize) {
@@ -953,6 +971,10 @@ impl<'m> Session<'m> {
         logits.clear();
         logits.resize(cfg.vocab_size, 0.0);
         m.matvec(m.lm_head_name(), &self.h, logits)?;
+        // LoRA: 본체 로짓 + scale·B(A·h). 학습 전(B=0)에는 값이 그대로다.
+        if let Some(ad) = self.adapter {
+            ad.apply(&self.h, logits);
+        }
         Ok(())
     }
 }

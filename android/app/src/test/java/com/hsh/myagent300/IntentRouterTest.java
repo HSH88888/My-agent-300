@@ -57,6 +57,17 @@ public class IntentRouterTest {
     }
 
     @Test
+    public void queryExtractionDropsSpacedRequestWords() {
+        // v1.0.4: "검색해 줘" 가 띄어 써 있어도 "주식 줘" 로 잘리지 않는다
+        assertEquals("주식", IntentRouter.extractQuery("네이버에서 주식 검색해 줘"));
+        assertEquals("주식", IntentRouter.extractQuery("네이버에서 주식 검색해 주세요"));
+        IntentRouter.Route r = IntentRouter.route("네이버에서 주식 검색해 줘");
+        assertEquals(IntentRouter.Kind.LEARN_NAVER, r.kind);
+        assertEquals("주식", r.query);
+        assertEquals("비트코인 시세", IntentRouter.extractQuery("네이버에서 비트코인 시세 찾아 줘"));
+    }
+
+    @Test
     public void stockCommandNeedsTickerOrPrice() {
         assertFalse(IntentRouter.route("주식 판단이 어려워").kind == IntentRouter.Kind.STOCK);
     }
