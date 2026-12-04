@@ -18,6 +18,8 @@ android/local.properties
 android/.idea/
 *.iml
 captures/
+# 릴리즈 서명 키(로컬 전용)
+android/app/*.jks
 
 # 기타
 *.log

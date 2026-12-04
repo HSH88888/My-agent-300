@@ -20,10 +20,21 @@ android {
 
     sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
 
+    // 로컬 릴리즈 서명 키(저장소에는 올리지 않는다: .gitignore 의 android/app/*.jks).
+    signingConfigs {
+        create("release") {
+            storeFile = file("myagent300.jks")
+            storePassword = "myagent300"
+            keyAlias = "myagent300"
+            keyPassword = "myagent300"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

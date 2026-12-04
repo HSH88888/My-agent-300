@@ -242,6 +242,31 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
   JNI 셰임은 C 가 아니라 **러스트(`src/ffi.rs` 의 `jni` 모듈)** 에 있어 NDK C 컴파일러 없이도 `.so` 를 만들 수 있습니다.
 - NDK 에 `clang` 이 없는 부분 설치 환경에서는 `tools/lld-linker.py`(rust-lld 래퍼)로 링크합니다.
 
+### 런처 아이콘 (벡터 XML 만, PNG 없음)
+
+2026-12-05 에 보여 드린 시안(러스트 오렌지 안테나 · 시안 테두리 로봇)의 기하를 그대로 옮겼습니다.
+
+- `res/drawable/ic_launcher_background.xml` — 딥 슬레이트 `#0E131B` 바탕에 은은한 서킷 링 2겹(`#1C2A3E` 36dp, `#162232` 31dp).
+- `res/drawable/ic_launcher_foreground.xml` — 108×108 viewport, 중심에서 최대 32.7dp 라 **66dp 안전 영역(반지름 33) 안**에 딱 맞습니다.
+  - 머리: 둥근 사각형 46.5×41dp(`#1E293B` + 시안 `#38BDF8` 2.4dp 테두리)·모서리 반지름 11.2dp / 귀 패드 5.6×16.7dp(`#38BDF8`)
+  - 바이저: 35.3×18.6dp(`#0B111C` + 시안-민트 `#22D3EE` 70% 테두리 1.1dp), 눈 2개 6.0×8.4dp(`#22D3EE`), 입/상태 바 16.7×2.8dp(`#F97316`)
+  - 목 받침 20.5×5.2dp(`#334155`), 안테나 스템(`#94A3B8`) + 노드 지름 8.4dp(`#F97316`, 원형 마스크에 잘리지 않게 **cy 25.5** 로 내림)
+- `res/mipmap-anydpi-v26/ic_launcher.xml`·`ic_launcher_round.xml` — `<adaptive-icon>` 으로 배경/전경 레이어 연결
+  (`AndroidManifest.xml` 의 `android:icon`·`android:roundIcon`). minSdk 26 이라 밀도별 PNG 는 두지 않습니다.
+- 실제 APK 안의 컴파일된 pathData 를 다시 그려 확인했습니다(배경 3 path · 전경 10 path, 색·기하 일치).
+
+### 릴리즈 서명
+
+`app/build.gradle.kts` 의 `signingConfigs.release` 가 `app/myagent300.jks`(store/key 모두 `myagent300`)를 씁니다.
+키 파일은 `.gitignore` 의 `android/app/*.jks` 로 제외되어 저장소에는 없습니다 — **키를 잃으면 같은 앱으로 업데이트할 수 없으니 따로 보관**하세요.
+
+```bash
+./gradlew assembleRelease
+# 결과: app/build/outputs/apk/release/app-release.apk  (v2 서명, 약 1.6MB)
+```
+
+> 예전에 `app-debug.apk`(디버그 키)를 설치했다면 서명이 달라 덮어 설치되지 않습니다. 기존 앱을 **삭제한 뒤** 이 APK 를 설치하세요.
+
 ### 화면
 
 | 탭 | 기능 |
@@ -434,6 +459,7 @@ rma_string_free(r);
 | `cargo test` | **97개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성·스트리밍 조각·UTF-8 스트림 + NEON 레인 순서 + **프로필 이름/규칙 학습·LoRA 어댑터 학습/저장/재로드·검색어 파싱**) |
 | `./gradlew testDebugUnitTest` | **48개 통과** (의도 라우팅·검색어 파싱, 성장 포맷·어댑터 표시, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
 | `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.9MB**(1,951,573바이트, versionCode 5 / 1.0.4), `lib/arm64-v8a/librma_agent.so`(1,046,840바이트) 포함 |
+| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,677,093바이트**(versionCode 4 / 1.0.3), `apksigner verify` **v2 서명 통과**(CN=Hwang Sehwan), 벡터 아이콘 2장(배경 1,156B·전경 3,700B) + adaptive-icon 2장 포함 |
 | 실제 모델 변환 | Qwen2.5-0.5B-Instruct 988MB bf16 → **281.9MB** `.rma300` (67초) |
 | 실제 모델 추론 (PC) | 영어/한국어 ChatML 생성 정상 — 575 → **112 ms/토큰** (2코어, v1.0.2) |
 | JNI 경계 (호스트 JVM) | open/chat/learnHtml/growth/memory/stock/feedback/deviceFacts 정상 + **nativeChatStream 72조각 콜백**, 콜백이 예외를 던져도 엔진은 최종 JSON 반환 |
