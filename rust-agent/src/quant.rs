@@ -217,20 +217,44 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Q4 블록들과 f32 벡터의 내적 (역양자화 없이 바로).
+///
+/// 블록 안쪽 루프는 4개 누산기로 고정 길이(16회)를 돌며 분기·나머지 연산을 없앤다.
+/// 모바일 ARM 코어에서는 이 분기 제거만으로도 체감 차이가 크다.
 pub fn dot_q4(blocks: &[u8], x: &[f32]) -> f32 {
-    let nb = n_blocks(x.len());
+    let nfull = x.len() / BLOCK;
     let mut acc = 0f32;
-    for b in 0..nb {
+    for b in 0..nfull {
+        let o = &blocks[b * Q4_BLOCK_BYTES..(b + 1) * Q4_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([o[0], o[1]]));
+        let xb = &x[b * BLOCK..(b + 1) * BLOCK];
+        let qs = &o[2..2 + BLOCK / 2];
+        let mut s0 = 0f32;
+        let mut s1 = 0f32;
+        let mut s2 = 0f32;
+        let mut s3 = 0f32;
+        // qs[i] 하위 니블 = i번 가중치, 상위 니블 = i+16번 가중치 (GGML Q4_0 배치)
+        let mut i = 0;
+        while i + 2 <= BLOCK / 2 {
+            let q0 = qs[i];
+            let q1 = qs[i + 1];
+            s0 += ((q0 & 0x0f) as f32 - 8.0) * xb[i];
+            s1 += ((q0 >> 4) as f32 - 8.0) * xb[i + BLOCK / 2];
+            s2 += ((q1 & 0x0f) as f32 - 8.0) * xb[i + 1];
+            s3 += ((q1 >> 4) as f32 - 8.0) * xb[i + 1 + BLOCK / 2];
+            i += 2;
+        }
+        acc += d * ((s0 + s1) + (s2 + s3));
+    }
+    // 32의 배수가 아닌 꼬리
+    if x.len() % BLOCK != 0 {
+        let b = nfull;
         let o = &blocks[b * Q4_BLOCK_BYTES..(b + 1) * Q4_BLOCK_BYTES];
         let d = f16_to_f32(u16::from_le_bytes([o[0], o[1]]));
         let mut s = 0f32;
-        for i in 0..BLOCK {
-            let idx = b * BLOCK + i;
-            if idx >= x.len() {
-                break;
-            }
-            let byte = o[2 + (i % (BLOCK / 2))];
-            let q = if i < BLOCK / 2 { byte & 0x0f } else { byte >> 4 };
+        for idx in b * BLOCK..x.len() {
+            let j = idx - b * BLOCK;
+            let byte = o[2 + (j % (BLOCK / 2))];
+            let q = if j < BLOCK / 2 { byte & 0x0f } else { byte >> 4 };
             s += (q as f32 - 8.0) * x[idx];
         }
         acc += d * s;
@@ -239,9 +263,34 @@ pub fn dot_q4(blocks: &[u8], x: &[f32]) -> f32 {
 }
 
 pub fn dot_i8(blocks: &[u8], x: &[f32]) -> f32 {
-    let nb = n_blocks(x.len());
+    let nfull = x.len() / BLOCK;
     let mut acc = 0f32;
-    for b in 0..nb {
+    for b in 0..nfull {
+        let base = b * I8_BLOCK_BYTES;
+        let scale = f32::from_le_bytes([
+            blocks[base],
+            blocks[base + 1],
+            blocks[base + 2],
+            blocks[base + 3],
+        ]);
+        let xb = &x[b * BLOCK..(b + 1) * BLOCK];
+        let qs = &blocks[base + 4..base + 4 + BLOCK];
+        let mut s0 = 0f32;
+        let mut s1 = 0f32;
+        let mut s2 = 0f32;
+        let mut s3 = 0f32;
+        let mut i = 0;
+        while i + 4 <= BLOCK {
+            s0 += (qs[i] as i8) as f32 * xb[i];
+            s1 += (qs[i + 1] as i8) as f32 * xb[i + 1];
+            s2 += (qs[i + 2] as i8) as f32 * xb[i + 2];
+            s3 += (qs[i + 3] as i8) as f32 * xb[i + 3];
+            i += 4;
+        }
+        acc += scale * ((s0 + s1) + (s2 + s3));
+    }
+    if x.len() % BLOCK != 0 {
+        let b = nfull;
         let base = b * I8_BLOCK_BYTES;
         let scale = f32::from_le_bytes([
             blocks[base],
@@ -250,28 +299,36 @@ pub fn dot_i8(blocks: &[u8], x: &[f32]) -> f32 {
             blocks[base + 3],
         ]);
         let mut s = 0f32;
-        for i in 0..BLOCK {
-            let idx = b * BLOCK + i;
-            if idx >= x.len() {
-                break;
-            }
-            s += (blocks[base + 4 + i] as i8) as f32 * x[idx];
+        for idx in b * BLOCK..x.len() {
+            let j = idx - b * BLOCK;
+            s += (blocks[base + 4 + j] as i8) as f32 * x[idx];
         }
         acc += scale * s;
     }
     acc
 }
 
-/// dtype에 맞는 내적.
+/// dtype에 맞는 내적. F32 경로는 벡터를 만들지 않고 바로 읽는다(행마다 할당 없음).
 pub fn dot(dtype: u8, raw: &[u8], x: &[f32]) -> f32 {
     match dtype {
         DTYPE_F32 => {
-            let mut v = Vec::with_capacity(x.len());
-            for i in 0..x.len() {
-                let b = &raw[i * 4..i * 4 + 4];
-                v.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let n = x.len().min(raw.len() / 4);
+            let mut s0 = 0f32;
+            let mut s1 = 0f32;
+            let mut i = 0;
+            while i + 2 <= n {
+                let a = &raw[i * 4..i * 4 + 4];
+                let b = &raw[(i + 1) * 4..(i + 1) * 4 + 4];
+                s0 += f32::from_le_bytes([a[0], a[1], a[2], a[3]]) * x[i];
+                s1 += f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * x[i + 1];
+                i += 2;
             }
-            dot_f32(&v, x)
+            while i < n {
+                let a = &raw[i * 4..i * 4 + 4];
+                s0 += f32::from_le_bytes([a[0], a[1], a[2], a[3]]) * x[i];
+                i += 1;
+            }
+            s0 + s1
         }
         DTYPE_I8 => dot_i8(raw, x),
         _ => dot_q4(raw, x),

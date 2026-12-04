@@ -479,7 +479,10 @@ public class MainActivity extends Activity {
 
     private void send(String text) {
         addBubble(text, true);
-        status.setText("생각 중… (기기에서는 토큰당 1초 안팎 걸릴 수 있어요)");
+        status.setText(StreamBuffer.progress(0));
+        // AI 말풍선을 먼저 만들고, 토큰이 나오는 대로 여기에 이어 붙인다.
+        final TextView aiBubble = addBubbleView("…", false);
+        scrollChatToBottom();
         IntentRouter.Route route = IntentRouter.route(text);
         io.execute(() -> {
             String reply;
@@ -491,18 +494,52 @@ public class MainActivity extends Activity {
                 } else if (route.kind == IntentRouter.Kind.STOCK) {
                     reply = stockReply(IntentRouter.stockJsonFromText(text));
                 } else {
-                    reply = replyText(engine.chat(text));
+                    reply = streamChat(text, aiBubble);
                 }
             } catch (Throwable t) {
                 reply = "처리 중 문제가 생겼어요: " + t;
             }
-            final String r = reply;
+            final String r = (reply == null || reply.isEmpty()) ? "…" : reply;
             ui.post(() -> {
-                addBubble(r, false);
+                // 최종 답으로 한 번 더 맞춘다(조각과 완성본이 다를 수 있음: trim 등)
+                aiBubble.setText(r);
+                appendChatLine("AI\t" + r.replace('\n', ' '));
+                scrollChatToBottom();
                 refreshStatusAsync();
                 refreshGrowthAsync();
             });
         });
+    }
+
+    /**
+     * 엔진 스트리밍 대화. 토큰 조각은 작업 스레드에서 오므로 메인 스레드로 넘겨 붙인다.
+     *
+     * @return 최종 답(문자열) 또는 오류 문구
+     */
+    private String streamChat(String text, TextView bubble) {
+        final StreamBuffer buf = new StreamBuffer();
+        String js = engine.chatStream(text, new AgentEngine.TokenListener() {
+            @Override
+            public void onToken(String chunk) {
+                buf.append(chunk);
+                final String partial = buf.text();
+                final int n = buf.count();
+                ui.post(() -> {
+                    bubble.setText(partial);
+                    status.setText(StreamBuffer.progress(n));
+                    scrollChatToBottom();
+                });
+            }
+        });
+        if (js == null) {
+            return "엔진이 열려 있지 않아요.";
+        }
+        String reply = replyText(js);
+        return (reply == null || reply.isEmpty()) ? buf.text() : reply;
+    }
+
+    private void scrollChatToBottom() {
+        ui.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
     }
 
     /** 네이버 검색 → HTML → 러스트 엔진 학습·영구 저장 */
@@ -560,6 +597,13 @@ public class MainActivity extends Activity {
     }
 
     private void addBubble(String text, boolean me) {
+        addBubbleView(text, me);
+        appendChatLine((me ? "나" : "AI") + "\t" + text.replace('\n', ' '));
+        scrollChatToBottom();
+    }
+
+    /** 말풍선만 만든다(로그·스크롤 없이). 스트리밍 말풍선을 먼저 띄울 때 쓴다. */
+    private TextView addBubbleView(String text, boolean me) {
         TextView t = new TextView(this);
         t.setText(text);
         t.setTextColor(Color.WHITE);
@@ -574,8 +618,7 @@ public class MainActivity extends Activity {
         lp.gravity = me ? Gravity.END : Gravity.START;
         lp.setMargins(me ? dp(48) : 0, dp(3), me ? 0 : dp(48), dp(3));
         chatList.addView(t, lp);
-        appendChatLine((me ? "나" : "AI") + "\t" + text.replace('\n', ' '));
-        ui.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+        return t;
     }
 
     private File chatFile() {

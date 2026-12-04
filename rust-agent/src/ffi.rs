@@ -119,6 +119,49 @@ pub extern "C" fn rma_chat(a: *mut RmaAgent, msg: *const c_char) -> *mut c_char 
     res
 }
 
+/// 스트리밍 대화(C ABI). `cb` 가 있으면 토큰 조각(UTF-8)을 호출할 때마다 넘긴다.
+/// 반환은 `rma_chat` 과 같은 최종 JSON — `rma_string_free` 로 해제.
+pub type RmaTokenCb = Option<unsafe extern "C" fn(chunk: *const c_char, user: *mut c_void)>;
+
+#[no_mangle]
+pub extern "C" fn rma_chat_stream(
+    a: *mut RmaAgent,
+    msg: *const c_char,
+    cb: RmaTokenCb,
+    user: *mut c_void,
+) -> *mut c_char {
+    let Some(agent) = (unsafe { a.as_ref() }) else {
+        return into_ptr(crate::tools::err_json("null agent"));
+    };
+    let Some(msg) = cstr(msg) else {
+        return into_ptr(crate::tools::err_json("null msg"));
+    };
+    guard(move || {
+        let Ok(mut g) = agent.inner.lock() else {
+            return crate::tools::err_json("poisoned");
+        };
+        let mut emit = |chunk: &str| {
+            if let Some(f) = cb {
+                if let Ok(c) = CString::new(chunk.replace('\0', " ")) {
+                    unsafe { f(c.as_ptr(), user) };
+                }
+            }
+        };
+        match g.chat_streaming(&msg, &mut emit) {
+            Ok(r) => {
+                let mut o = Json::obj();
+                o.set("ok", Json::Bool(true));
+                o.set("reply", Json::Str(r.text));
+                o.set("used_model", Json::Bool(r.used_model));
+                o.set("memories_used", Json::Num(r.memories_used as f64));
+                o.set("intent", Json::Str(r.intent));
+                o.dumps()
+            }
+            Err(e) => crate::tools::err_json(&e.to_string()),
+        }
+    })
+}
+
 /// 안드로이드 등에서 이미 받아 온 HTML을 학습.
 #[no_mangle]
 pub extern "C" fn rma_learn_html(
@@ -480,6 +523,12 @@ pub mod jni {
     const IDX_NEW_STRING_UTF: usize = 167;
     const IDX_GET_STRING_UTF_CHARS: usize = 169;
     const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
+    const IDX_GET_OBJECT_CLASS: usize = 31;
+    const IDX_GET_METHOD_ID: usize = 33;
+    const IDX_CALL_VOID_METHOD_A: usize = 63;
+    const IDX_EXCEPTION_OCCURRED: usize = 15;
+    const IDX_EXCEPTION_CLEAR: usize = 17;
+    const IDX_DELETE_LOCAL_REF: usize = 23;
 
     #[inline]
     unsafe fn fn_ptr(env: JniEnv, idx: usize) -> usize {
@@ -509,6 +558,97 @@ pub mod jni {
         let f: unsafe extern "system" fn(JniEnv, *const c_char) -> JString =
             unsafe { std::mem::transmute(fn_ptr(env, IDX_NEW_STRING_UTF)) };
         unsafe { f(env, c.as_ptr()) }
+    }
+
+    pub unsafe fn delete_local_ref(env: JniEnv, o: JObject) {
+        if env.is_null() || o.is_null() {
+            return;
+        }
+        let f: unsafe extern "system" fn(JniEnv, JObject) =
+            unsafe { std::mem::transmute(fn_ptr(env, IDX_DELETE_LOCAL_REF)) };
+        unsafe { f(env, o) }
+    }
+
+    /// `onToken(String)` 메서드 id. 없으면 0.
+    pub unsafe fn token_method(env: JniEnv, obj: JObject) -> usize {
+        if env.is_null() || obj.is_null() {
+            return 0;
+        }
+        let get_class: unsafe extern "system" fn(JniEnv, JObject) -> JObject =
+            unsafe { std::mem::transmute(fn_ptr(env, IDX_GET_OBJECT_CLASS)) };
+        let cls = unsafe { get_class(env, obj) };
+        if cls.is_null() {
+            return 0;
+        }
+        let get_mid: unsafe extern "system" fn(JniEnv, JObject, *const c_char, *const c_char) -> usize =
+            unsafe { std::mem::transmute(fn_ptr(env, IDX_GET_METHOD_ID)) };
+        let name = CString::new("onToken").unwrap();
+        let sig = CString::new("(Ljava/lang/String;)V").unwrap();
+        let mid = unsafe { get_mid(env, cls, name.as_ptr(), sig.as_ptr()) };
+        unsafe { delete_local_ref(env, cls) };
+        if unsafe { exception_occurred(env) } {
+            unsafe { exception_clear(env) };
+            return 0;
+        }
+        mid
+    }
+
+    unsafe fn exception_occurred(env: JniEnv) -> bool {
+        let f: unsafe extern "system" fn(JniEnv) -> JObject =
+            unsafe { std::mem::transmute(fn_ptr(env, IDX_EXCEPTION_OCCURRED)) };
+        !unsafe { f(env) }.is_null()
+    }
+
+    unsafe fn exception_clear(env: JniEnv) {
+        let f: unsafe extern "system" fn(JniEnv) =
+            unsafe { std::mem::transmute(fn_ptr(env, IDX_EXCEPTION_CLEAR)) };
+        unsafe { f(env) }
+    }
+
+    /// 자바 콜백(`onToken`)으로 토큰 조각을 보내는 싱크. 콜백이 예외를 던지면 스스로 멈춘다.
+    pub struct TokenSink {
+        env: JniEnv,
+        obj: JObject,
+        mid: usize,
+        dead: bool,
+    }
+
+    impl TokenSink {
+        pub unsafe fn new(env: JniEnv, obj: JObject) -> TokenSink {
+            let mid = unsafe { token_method(env, obj) };
+            TokenSink {
+                env,
+                obj,
+                mid,
+                dead: mid == 0,
+            }
+        }
+
+        pub fn is_dead(&self) -> bool {
+            self.dead
+        }
+
+        pub fn emit(&mut self, chunk: &str) {
+            if self.dead || chunk.is_empty() || self.env.is_null() || self.obj.is_null() {
+                return;
+            }
+            unsafe {
+                let js = new_string(self.env, chunk);
+                if js.is_null() {
+                    return;
+                }
+                // jvalue(8바이트 유니언) 하나를 포인터로 넘긴다 (varargs 없이 ABI 안전).
+                let args: [usize; 1] = [js as usize];
+                let call: unsafe extern "system" fn(JniEnv, JObject, usize, *const usize) =
+                    std::mem::transmute(fn_ptr(self.env, IDX_CALL_VOID_METHOD_A));
+                call(self.env, self.obj, self.mid, args.as_ptr());
+                delete_local_ref(self.env, js);
+                if exception_occurred(self.env) {
+                    exception_clear(self.env);
+                    self.dead = true;
+                }
+            }
+        }
     }
 
     fn err(msg: &str) -> String {
@@ -593,6 +733,36 @@ pub mod jni {
             let Some(a) = agent(handle) else { return err("agent not open") };
             let Ok(mut g) = a.inner.lock() else { return err("poisoned") };
             match g.chat(&m) {
+                Ok(r) => {
+                    let mut o = Json::obj();
+                    o.set("ok", Json::Bool(true));
+                    o.set("reply", Json::Str(r.text));
+                    o.set("used_model", Json::Bool(r.used_model));
+                    o.set("memories_used", Json::Num(r.memories_used as f64));
+                    o.set("intent", Json::Str(r.intent));
+                    o.dumps()
+                }
+                Err(e) => err(&e.to_string()),
+            }
+        })
+    }
+
+    /// 토큰이 나오는 대로 `callback.onToken(String chunk)` 로 보낸다.
+    /// 반환은 `nativeChat` 과 같은 최종 JSON(둘 다 쓸 수 있게).
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeChatStream(
+        env: JniEnv,
+        _c: JObject,
+        handle: i64,
+        msg: JString,
+        callback: JObject,
+    ) -> JString {
+        let m = unsafe { get_string(env, msg) }.unwrap_or_default();
+        chat_guard!(env, {
+            let Some(a) = agent(handle) else { return err("agent not open") };
+            let Ok(mut g) = a.inner.lock() else { return err("poisoned") };
+            let mut sink = unsafe { TokenSink::new(env, callback) };
+            match g.chat_streaming(&m, &mut |chunk: &str| sink.emit(chunk)) {
                 Ok(r) => {
                     let mut o = Json::obj();
                     o.set("ok", Json::Bool(true));

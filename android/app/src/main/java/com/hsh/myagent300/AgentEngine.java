@@ -80,6 +80,25 @@ public final class AgentEngine {
         return nativeChat(handle, message);
     }
 
+    /**
+     * 토큰 조각 콜백. {@code onToken} 은 네이티브 추론 스레드(작업 스레드)에서 호출된다.
+     * 화면을 건드리려면 반드시 메인 핸들러로 넘겨야 한다.
+     */
+    public interface TokenListener {
+        void onToken(String chunk);
+    }
+
+    /**
+     * 대화를 스트리밍으로 받는다. 토큰이 나올 때마다 {@code listener.onToken(chunk)} 이 불리고,
+     * 반환값은 {@link #chat(String)} 과 같은 최종 JSON 이다.
+     */
+    public synchronized String chatStream(String message, TokenListener listener) {
+        if (handle == 0) {
+            return null;
+        }
+        return nativeChatStream(handle, message, listener);
+    }
+
     /** JSON 도구 호출 (tools.rs 디스패처) */
     public synchronized String dispatch(String json) {
         if (handle == 0) {
@@ -167,6 +186,8 @@ public final class AgentEngine {
     private static native void nativeClose(long handle);
 
     private static native String nativeChat(long handle, String message);
+
+    private native String nativeChatStream(long handle, String message, Object callback);
 
     private static native String nativeDispatch(long handle, String json);
 

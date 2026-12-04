@@ -25,12 +25,13 @@ use crate::model::{chatml_prompt, Model, Session};
 use crate::naver_learn::{self, learned_reply};
 use crate::sampler::{sample, GenParams};
 use crate::stock_support::{self, StockContext};
+use crate::tokenizer::Utf8Stream;
 use crate::{now_unix, rng::Rng, Result};
 use std::path::Path;
 
 pub const DEFAULT_SYSTEM: &str = "너는 사용자 전용 온디바이스 비서 '마이 에이전트 300'이다. \
-짧고 정확한 한국어로 답한다. 아래 [기억]에 있는 내용은 사용자가 직접 학습시킨 오프라인 지식이므로 \
-관련이 있으면 근거로 사용하고, 없으면 모른다고 솔직히 말한다. 추측을 사실처럼 말하지 않는다.";
+짧고 정확한 한국어로 답한다. [기억]의 내용은 사용자가 학습시킨 지식이니 관련 있으면 근거로 쓰고, \
+없으면 모른다고 말한다. 추측을 사실처럼 말하지 않는다.";
 
 #[derive(Debug, Clone)]
 pub struct ChatReply {
@@ -153,7 +154,32 @@ impl Agent {
         }
     }
 
+    /// 대화를 하면서 토큰이 나오는 대로 화면에 보낼 수 있는 경로.
+    ///
+    /// 모델 경로는 생성 중간 텍스트를, 학습·기억·성장 같은 도구 경로는 완성된 답을 한 조각으로 넘긴다.
+    /// 반환값은 `chat()` 과 같은 최종 결과이므로, UI 는 완료 시 이 값으로 한 번 더 맞추면 된다.
+    pub fn chat_streaming<F: FnMut(&str)>(&mut self, user: &str, on_delta: &mut F) -> Result<ChatReply> {
+        match detect_intent(user) {
+            Intent::Chat => self.chat_plain_with(user, on_delta),
+            _ => {
+                let r = self.chat(user)?;
+                if !r.text.is_empty() {
+                    on_delta(&r.text);
+                }
+                Ok(r)
+            }
+        }
+    }
+
     fn chat_plain(&mut self, user: &str) -> Result<ChatReply> {
+        self.chat_plain_with(user, &mut |_| {})
+    }
+
+    fn chat_plain_with<F: FnMut(&str)>(
+        &mut self,
+        user: &str,
+        on_delta: &mut F,
+    ) -> Result<ChatReply> {
         let ctx = self.store.context_block(user, 3);
         let memories_used = if ctx.contains("[기억]") {
             ctx.lines().filter(|l| l.starts_with("- ")).count()
@@ -169,7 +195,7 @@ impl Agent {
             let prompt = chatml_prompt(Some(&system), &self.history, user);
             let params = self.params;
             let max_seq = self.max_seq.max(64);
-            let text = generate(model, &prompt, &params, max_seq)?;
+            let text = generate_streaming(model, &prompt, &params, max_seq, on_delta)?;
             if !text.trim().is_empty() {
                 self.push_history(user, &text);
                 return Ok(ChatReply {
@@ -181,6 +207,9 @@ impl Agent {
             }
         }
         let text = self.offline_reply(user, &ctx);
+        if !text.is_empty() {
+            on_delta(&text);
+        }
         self.push_history(user, &text);
         Ok(ChatReply {
             text,
@@ -498,7 +527,15 @@ pub fn err_json(msg: &str) -> String {
 }
 
 /// 모델로 생성. 프롬프트가 max_seq를 넘으면 뒤쪽을 남긴다.
-pub fn generate(model: &Model, prompt: &str, p: &GenParams, max_seq: usize) -> Result<String> {
+/// 토큰이 나올 때마다 이미 완성된 UTF-8 텍스트 조각(delta)을 `on_delta` 로 넘긴다.
+/// 반환값은 전체 응답(trim)이며, 조각을 모두 이어 붙인 것과 내용이 같다.
+pub fn generate_streaming<F: FnMut(&str)>(
+    model: &Model,
+    prompt: &str,
+    p: &GenParams,
+    max_seq: usize,
+    on_delta: &mut F,
+) -> Result<String> {
     let mut ids = model.tok.encode(prompt);
     let budget = max_seq.saturating_sub(p.max_new.min(max_seq / 2)).max(16);
     if ids.len() > budget {
@@ -507,42 +544,52 @@ pub fn generate(model: &Model, prompt: &str, p: &GenParams, max_seq: usize) -> R
     let mut sess = Session::new(model, max_seq);
     let mut logits: Vec<f32> = Vec::new();
     for &t in &ids {
-        logits = sess.forward(t)?;
+        sess.forward_into(t, &mut logits)?;
     }
     let mut rng = Rng::new(p.seed ^ now_unix());
     let mut out: Vec<u32> = Vec::new();
     let stop = [model.cfg.eos_id, model.cfg.im_end_id];
+    // 토큰이 한글 음절 중간에서 끊겨도 글자가 깨지지 않게 완성된 UTF-8 만 내보낸다.
+    let mut stream = Utf8Stream::new();
     for _ in 0..p.max_new {
-        let mut l = logits.clone();
         if p.repetition_penalty != 1.0 {
             for &t in ids.iter().chain(out.iter()).rev().take(48) {
                 let i = t as usize;
-                if i < l.len() {
-                    l[i] = if l[i] > 0.0 {
-                        l[i] / p.repetition_penalty
+                if i < logits.len() {
+                    logits[i] = if logits[i] > 0.0 {
+                        logits[i] / p.repetition_penalty
                     } else {
-                        l[i] * p.repetition_penalty
+                        logits[i] * p.repetition_penalty
                     };
                 }
             }
         }
-        let tok = sample(&l, p, &mut rng);
+        let tok = sample(&logits, p, &mut rng);
         if stop.contains(&tok) {
             break;
         }
         out.push(tok);
-        // 줄바꿈 + 사용자 턴 시작은 생성 중단 신호
-        let text = model.tok.decode(&out);
-        if text.ends_with("<|im_start|>") {
+        if let Some(s) = stream.push(model.tok.token_bytes(tok)) {
+            on_delta(s);
+        }
+        // 사용자 턴 시작은 생성 중단 신호
+        if stream.text().trim_end().ends_with("<|im_start|>") {
             break;
         }
         // 시퀀스가 가득 차면 생성만 멈추고 지금까지를 돌려준다
-        match sess.forward(tok) {
-            Ok(l) => logits = l,
-            Err(_) => break,
+        if sess.forward_into(tok, &mut logits).is_err() {
+            break;
         }
     }
+    if let Some(s) = stream.flush() {
+        on_delta(s);
+    }
     Ok(model.tok.decode(&out).trim().to_string())
+}
+
+/// 스트리밍 없이 한 번에 받는 기존 API.
+pub fn generate(model: &Model, prompt: &str, p: &GenParams, max_seq: usize) -> Result<String> {
+    generate_streaming(model, prompt, p, max_seq, &mut |_| {})
 }
 
 // ------------------------------------------------------------- 의도 판단

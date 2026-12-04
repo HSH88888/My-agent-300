@@ -15,7 +15,8 @@ pub struct GenParams {
 impl Default for GenParams {
     fn default() -> Self {
         GenParams {
-            max_new: 128,
+            // 모바일 대화: 64~80 토큰이면 한 답변으로 충분하고, 답이 늦게 끝나는 느낌을 줄인다.
+            max_new: 72,
             temperature: 0.7,
             top_k: 40,
             top_p: 0.9,

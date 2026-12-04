@@ -26,9 +26,62 @@ use crate::quant;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const MAGIC: [u8; 8] = *b"RMA300\x00\x01";
 pub const FORMAT_VERSION: u32 = 1;
+
+/// 모바일에서는 빅코어 수(대개 4~6)까지만 쓴다. 그 이상은 메모리 대역폭이 병목이라
+/// 스레드 생성 비용만 늘어난다.
+pub const MAX_THREADS: usize = 6;
+
+/// 이보다 작은 행렬은 스레드를 나누는 비용이 더 크다(행×열 곱셈 횟수 기준).
+const PAR_MIN_WORK: usize = 200_000;
+
+static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(0); // 0 = 자동
+static ENV_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// 추론에 쓸 스레드 수 상한을 고정한다(0 = 자동). 벤치·저전력 모드용.
+pub fn set_thread_limit(n: usize) {
+    THREAD_LIMIT.store(n.min(MAX_THREADS), Ordering::Relaxed);
+}
+
+/// 지금 설정으로 쓸 스레드 수: `set_thread_limit` > `RMA_THREADS` 환경변수 > CPU 수.
+pub fn thread_cap() -> usize {
+    let fixed = THREAD_LIMIT.load(Ordering::Relaxed);
+    if fixed > 0 {
+        return fixed.min(MAX_THREADS).max(1);
+    }
+    let env = *ENV_THREADS.get_or_init(|| {
+        std::env::var("RMA_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(MAX_THREADS).max(1))
+            .unwrap_or(0)
+    });
+    if env > 0 {
+        return env;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(MAX_THREADS)
+        .max(1)
+}
+
+/// 이 행렬을 몇 스레드로 나눌지. 행이 적거나 전체 일이 작으면 1(순차).
+pub fn plan_threads(rows: usize, cols: usize) -> usize {
+    let cap = thread_cap();
+    if cap <= 1 || rows == 0 {
+        return 1;
+    }
+    if rows.saturating_mul(cols) < PAR_MIN_WORK {
+        return 1;
+    }
+    // 한 스레드에 최소 32행은 맡긴다(작은 조각으로 쪼개면 이득이 사라진다)
+    cap.min((rows / 32).max(1))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -331,7 +384,21 @@ impl Model {
     }
 
     /// y = W·x (W: [rows, cols]) — 행 단위 역양자화 내적.
+    /// 행이 충분히 많으면 여러 코어로 나누고, 아니면 한 스레드로 돌린다.
     pub fn matvec(&self, name: &str, x: &[f32], out: &mut [f32]) -> Result<()> {
+        let rows = self.t(name)?.dims.first().copied().unwrap_or(0).min(out.len());
+        let cols = self.t(name)?.cols();
+        self.matvec_with_threads(name, x, out, plan_threads(rows, cols))
+    }
+
+    /// `nthreads` 를 직접 지정하는 matvec(테스트·벤치용). 결과는 스레드 수와 무관하게 같다.
+    pub fn matvec_with_threads(
+        &self,
+        name: &str,
+        x: &[f32],
+        out: &mut [f32],
+        nthreads: usize,
+    ) -> Result<()> {
         let t = self.t(name)?;
         if t.dims.len() != 2 {
             return Err(Error::Format(format!("{name} is not 2D")));
@@ -341,12 +408,28 @@ impl Model {
             return Err(Error::Format(format!("{name}: x len {} < cols {cols}", x.len())));
         }
         let rows = t.dims[0].min(out.len());
+        if rows == 0 {
+            return Ok(());
+        }
+        let x = &x[..cols];
+        let dtype = t.dtype;
         let rb = t.row_bytes();
         let base = t.off;
-        for r in 0..rows {
-            let row = &self.buf[base + r * rb..base + (r + 1) * rb];
-            out[r] = dot_raw(t.dtype, row, &x[..cols]);
+        let n = nthreads.clamp(1, MAX_THREADS).min(rows);
+        if n <= 1 {
+            matvec_rows(&self.buf, dtype, base, rb, x, &mut out[..rows]);
+            return Ok(());
         }
+        let chunk = rows.div_ceil(n);
+        let buf: &[u8] = &self.buf;
+        std::thread::scope(|s| {
+            for (ci, chunk_out) in out[..rows].chunks_mut(chunk).enumerate() {
+                let lo = base + ci * chunk * rb;
+                s.spawn(move || {
+                    matvec_rows(buf, dtype, lo, rb, x, chunk_out);
+                });
+            }
+        });
         Ok(())
     }
 
@@ -409,27 +492,15 @@ impl Model {
 
 #[inline]
 fn dot_raw(dtype: u8, raw: &[u8], x: &[f32]) -> f32 {
-    match dtype {
-        quant::DTYPE_F32 => {
-            let n = x.len().min(raw.len() / 4);
-            let mut s0 = 0f32;
-            let mut s1 = 0f32;
-            let mut i = 0;
-            while i + 2 <= n {
-                let a = &raw[i * 4..i * 4 + 4];
-                let b = &raw[(i + 1) * 4..(i + 1) * 4 + 4];
-                s0 += f32::from_le_bytes([a[0], a[1], a[2], a[3]]) * x[i];
-                s1 += f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * x[i + 1];
-                i += 2;
-            }
-            while i < n {
-                let a = &raw[i * 4..i * 4 + 4];
-                s0 += f32::from_le_bytes([a[0], a[1], a[2], a[3]]) * x[i];
-                i += 1;
-            }
-            s0 + s1
-        }
-        other => quant::dot(other, raw, x),
+    quant::dot(dtype, raw, x)
+}
+
+/// `rows`개 행을 순서대로 내적한다. 여러 스레드가 서로 다른 구간을 맡으므로
+/// 결과는 스레드 수와 상관없이 비트 단위로 같다.
+fn matvec_rows(buf: &[u8], dtype: u8, base: usize, rb: usize, x: &[f32], out: &mut [f32]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let off = base + i * rb;
+        *slot = dot_raw(dtype, &buf[off..off + rb], x);
     }
 }
 
@@ -454,6 +525,8 @@ pub struct Session<'m> {
     cos: Vec<f32>,
     sin: Vec<f32>,
     scores: Vec<f32>,
+    /// 토큰마다 다시 만들지 않는 RMSNorm 가중치 버퍼
+    norm_w: Vec<f32>,
 }
 
 fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
@@ -498,6 +571,7 @@ impl<'m> Session<'m> {
             cos: vec![0f32; half],
             sin: vec![0f32; half],
             scores: vec![0f32; max_seq],
+            norm_w: vec![0f32; cfg.hidden],
         }
     }
 
@@ -536,8 +610,16 @@ impl<'m> Session<'m> {
         }
     }
 
-    /// 토큰 하나를 넣고 다음 토큰 로짓을 돌려준다.
+    /// 토큰 하나를 넣고 다음 토큰 로짓을 돌려준다(Prefill·생성 공용).
+    /// 호출마다 새 백터를 만들지 않고 `self.logits_buf` 를 재사용한다.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        self.forward_into(token, &mut logits)?;
+        Ok(logits)
+    }
+
+    /// 토큰 하나를 넣고 로짓을 `logits` 에 채운다. 버퍼를 재사용하려면 이 함수를 쓴다.
+    pub fn forward_into(&mut self, token: u32, logits: &mut Vec<f32>) -> Result<()> {
         if self.pos >= self.max_seq {
             return Err(Error::Unsupported(format!(
                 "sequence full ({} tokens); increase max_seq / reset",
@@ -557,12 +639,11 @@ impl<'m> Session<'m> {
 
         m.embedding_row("model.embed_tokens.weight", token, &mut self.x)?;
 
-        let mut norm_w = vec![0f32; hidden];
         for l in 0..cfg.n_layers {
             let p = |s: &str| format!("model.layers.{l}.{s}");
             // --- attention ---
-            m.vec_f32(&p("input_layernorm.weight"), &mut norm_w)?;
-            rmsnorm(&self.x, &norm_w, cfg.norm_eps, &mut self.h);
+            m.vec_f32(&p("input_layernorm.weight"), &mut self.norm_w)?;
+            rmsnorm(&self.x, &self.norm_w, cfg.norm_eps, &mut self.h);
 
             m.matvec(&p("self_attn.q_proj.weight"), &self.h, &mut self.q)?;
             m.matvec(&p("self_attn.k_proj.weight"), &self.h, &mut self.k)?;
@@ -642,8 +723,8 @@ impl<'m> Session<'m> {
             }
 
             // --- MLP (SwiGLU) ---
-            m.vec_f32(&p("post_attention_layernorm.weight"), &mut norm_w)?;
-            rmsnorm(&self.x, &norm_w, cfg.norm_eps, &mut self.h);
+            m.vec_f32(&p("post_attention_layernorm.weight"), &mut self.norm_w)?;
+            rmsnorm(&self.x, &self.norm_w, cfg.norm_eps, &mut self.h);
             m.matvec(&p("mlp.gate_proj.weight"), &self.h, &mut self.gate)?;
             m.matvec(&p("mlp.up_proj.weight"), &self.h, &mut self.up)?;
             for i in 0..cfg.ffn_hidden {
@@ -655,12 +736,13 @@ impl<'m> Session<'m> {
             }
         }
 
-        m.vec_f32("model.norm.weight", &mut norm_w)?;
-        rmsnorm(&self.x, &norm_w, cfg.norm_eps, &mut self.h);
+        m.vec_f32("model.norm.weight", &mut self.norm_w)?;
+        rmsnorm(&self.x, &self.norm_w, cfg.norm_eps, &mut self.h);
         self.pos += 1;
-        let mut logits = vec![0f32; cfg.vocab_size];
-        m.matvec(m.lm_head_name(), &self.h, &mut logits)?;
-        Ok(logits)
+        logits.clear();
+        logits.resize(cfg.vocab_size, 0.0);
+        m.matvec(m.lm_head_name(), &self.h, logits)?;
+        Ok(())
     }
 }
 
@@ -704,5 +786,27 @@ mod tests {
         assert_eq!(row_bytes(quant::DTYPE_F32, 10), 40);
         assert_eq!(row_bytes(quant::DTYPE_Q4, 32), 18);
         assert_eq!(row_bytes(quant::DTYPE_Q4, 33), 36);
+    }
+
+    #[test]
+    fn thread_cap_is_bounded() {
+        set_thread_limit(1);
+        assert_eq!(thread_cap(), 1);
+        set_thread_limit(99);
+        assert_eq!(thread_cap(), MAX_THREADS);
+        set_thread_limit(0);
+        assert!((1..=MAX_THREADS).contains(&thread_cap()));
+    }
+
+    #[test]
+    fn small_matrices_stay_single_threaded() {
+        set_thread_limit(6);
+        // 128x128 = 16K — 스레드 비용이 더 큰 구간
+        assert_eq!(plan_threads(128, 128), 1);
+        // 출력 투영처럼 큰 행렬만 나눈다
+        assert!(plan_threads(896, 896) > 1);
+        // 행이 아주 적으면(1) 무조건 순차
+        assert_eq!(plan_threads(1, 100_000), 1);
+        set_thread_limit(0);
     }
 }

@@ -180,8 +180,49 @@ impl Tokenizer {
     }
 }
 
-fn find_sub(h: &[u8], n: &[u8]) -> Option<usize> {
-    if n.is_empty() || n.len() > h.len() {
+/// 토큰 조각을 하나씩 받아 "완성된 UTF-8" 텍스트만 돌려주는 스트리밍 디코더.
+///
+/// 바이트 레벨 BPE 는 한글 한 글자를 여러 토큰으로 나누므로, 토큰마다
+/// `decode()` 하면 글자가 깨지거나 U+FFFD 가 생긴다. 여기서는 미완성 바이트를
+/// 다음 토큰까지 붙잡아 두었다가 다 채워졌을 때만 내보낸다.
+#[derive(Debug, Default)]
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+    emitted: usize,
+}
+
+impl Utf8Stream {
+    pub fn new() -> Utf8Stream {
+        Utf8Stream::default()
+    }
+
+    /// 바이트를 넣고, 이번에 처음으로 완성된 조각이 있으면 돌려준다.
+    pub fn push(&mut self, bytes: &[u8]) -> Option<&str> {
+        self.pending.extend_from_slice(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(_) => self.pending.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid <= self.emitted {
+            return None;
+        }
+        let start = self.emitted;
+        self.emitted = valid;
+        std::str::from_utf8(&self.pending[start..valid]).ok()
+    }
+
+    /// 남은 바이트 중 완성분을 마저 돌려준다(생성 종료 시).
+    pub fn flush(&mut self) -> Option<&str> {
+        self.push(&[])
+    }
+
+    /// 지금까지 이어 붙인 전체 텍스트(불완전 꼬리는 제외).
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.pending[..self.emitted]).unwrap_or("")
+    }
+}
+
+fn find_sub(h: &[u8], n: &[u8]) -> Option<usize> {    if n.is_empty() || n.len() > h.len() {
         return None;
     }
     (0..=h.len() - n.len()).find(|&i| &h[i..i + n.len()] == n)
@@ -312,5 +353,26 @@ mod tests {
         // 4바이트 이모지는 바이트 토큰으로 남는다
         assert!(!ids.is_empty());
         assert_eq!(t.decode(&ids), "😀 emoji");
+    }
+
+    #[test]
+    fn utf8_stream_holds_back_split_characters() {
+        // "한" = ED 95 9C — 토큰이 바이트 단위로 쪼개져도 글자가 깨지지 않아야 한다
+        let mut s = Utf8Stream::new();
+        assert_eq!(s.push(&[0xED]), None);
+        assert_eq!(s.push(&[0x95]), None);
+        assert_eq!(s.push(&[0x9C]), Some("한"));
+        assert_eq!(s.push("글".as_bytes()), Some("글"));
+        assert_eq!(s.push(b" ok"), Some(" ok"));
+        assert_eq!(s.text(), "한글 ok");
+        assert_eq!(s.flush(), None);
+    }
+
+    #[test]
+    fn utf8_stream_emits_ascii_immediately() {
+        let mut s = Utf8Stream::new();
+        assert_eq!(s.push(b"he"), Some("he"));
+        assert_eq!(s.push(b"llo"), Some("llo"));
+        assert_eq!(s.text(), "hello");
     }
 }

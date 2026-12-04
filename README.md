@@ -42,10 +42,19 @@ rust-agent/target/release/agent-cli gen models/qwen2.5-0.5b-instruct-q4.rma300 "
 
 | 입력 | 출력 | 시간 |
 |------|------|------|
-| `The capital of France is` (greedy) | `Paris. It was founded by the French army in` | 10토큰 / 10초 |
-| ChatML 한국어 자기소개 요청 | `안녕하십니까! 당신은 어떤 정보나 경험을 갖추고 있을까요? …` | 40토큰 / 40초 |
+| `The capital of France is` (greedy) | `Paris. It was founded by the French army in` | 10토큰 / 10초 (v1.0.1) |
+| ChatML 한국어 자기소개 요청 | `안녕하십니까! 당신은 어떤 정보나 경험을 갖추고 있을까요? …` | 40토큰 / 40초 (v1.0.1) |
 
-> 약 **1초/토큰**(SIMD·멀티스레드 없는 순수 `std` 구현, 2코어). 폰(arm64)에서는 코어 성능에 따라 달라집니다.
+v1.0.2에서 멀티코어 `matvec` + 내적 커널 개선 후 (같은 2코어 컨테이너, `examples/bench_gen.rs`):
+
+| 스레드 | prefill | 생성 | 비고 |
+|--------|---------|------|------|
+| 1 (병렬화 끔) | 191.5 ms/tok | 193.8 ms/tok | 분기 제거한 순차 커널 |
+| 2 (이 컨테이너 코어 수) | 115.9 ms/tok | **112.3 ms/tok** | 1.73배 |
+| 4 (2코어에 강제) | 132.8 ms/tok | 138.4 ms/tok | 과다 구독은 손해 |
+
+> v1.0.1 원본 코드 575 ms/tok → v1.0.2 **112 ms/tok** (약 **5.1배**). 폰은 코어가 6~8개라
+> `available_parallelism` 상한(6)까지 더 빨라지고, 생성 중에도 화면에 토큰이 실시간으로 보입니다.
 
 ---
 
@@ -234,10 +243,35 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
 
 | 탭 | 기능 |
 |----|------|
-| **대화** | 로컬 엔진과 대화(모델 없으면 규칙/기억 모드). "네이버에서 OO 검색해서 기억해 둬" → 자동 학습 후 답변. 최근 20줄은 `chat.log` 에 남습니다. |
+| **대화** | 로컬 엔진과 대화(모델 없으면 규칙/기억 모드). **답변 말풍선이 먼저 생기고 토큰이 나오는 대로 채워지며**, 상태줄에 `답변 생성 중… (N토큰)` 이 표시됩니다. "네이버에서 OO 검색해서 기억해 둬" → 자동 학습 후 답변. 최근 20줄은 `chat.log` 에 남습니다. |
 | **성장** | 처음 vs 지금(기억 수·용량·증가분), 네이버 학습/폰 정보/교정 건수, 성장 타임라인, **폰 정보 갱신**(기기·OS·화면·언어·설치 앱 목록 스냅샷) |
 | **기억** | 저장된 기억 목록(종류/요약/id), 교정 입력(자기 개선) |
 | **설정** | **뇌 파일 원클릭 받기**(269MB 5조각→합치기→SHA-256 검증→자동 연결) / `.rma300` 파일 선택(SAF) / URL 다운로드 / 모델 다시 읽기, 외부 앱 연동 스위치와 방법 안내, 엔진 정보 |
+
+### 실시간 스트리밍 · 멀티코어 추론 (v1.0.2)
+
+"생각 중…"에서 멈춘 것처럼 보이던 문제를 두 갈래로 고쳤습니다.
+
+**1) 멀티코어** — `rust-agent/src/model.rs`
+
+- `Model::matvec` 가 `std::thread::scope` 로 **행 구간을 나눠** 여러 코어에서 내적합니다.
+  스레드 수는 `available_parallelism()` 을 최대 `MAX_THREADS=6` 까지, 행×열이 20만 미만이거나
+  행이 32개 미만이면 **1스레드로 자동 폴백**(스레드 생성 비용이 이득보다 큰 구간).
+- 결과는 스레드 수와 **비트 단위로 동일**합니다(행마다 독립 계산). `tests/streaming_parallel.rs` 가 1/2/3/4/6스레드를 비교합니다.
+- `quant::dot_q4`·`dot_i8` 내부 루프에서 원소마다 있던 분기·나머지 연산을 없애고 4개 누산기로 고정 길이 반복합니다.
+- `Session::forward_into` 로 로짓·RMSNorm 버퍼를 **토큰마다 다시 만들지 않고 재사용**하고, 생성 루프에서도 로짓 복사본을 없앴습니다.
+- `GenParams::max_new` 기본값 128 → **72**, 시스템 프롬프트도 짧게 다듬어 prefill 을 줄였습니다.
+
+**2) 실시간 스트리밍** — `tools.rs` / `ffi.rs` / `android/`
+
+- `tools::generate_streaming(model, prompt, params, max_seq, on_delta)` 가 토큰이 나올 때마다 텍스트 조각을 콜백으로 넘깁니다.
+  기존 `generate()` 는 이 함수로 위임하므로 결과·시드는 그대로입니다.
+- `tokenizer::Utf8Stream` 이 **미완성 UTF-8 바이트를 붙잡아** 두었다가 완성될 때만 내보냅니다(한글 음절이 토큰 경계에서 쪼개져도 깨지지 않음).
+- JNI `nativeChatStream(handle, message, callback)` → 자바 `callback.onToken(String)` 을 호출합니다.
+  `AgentEngine.chatStream(msg, TokenListener)` 로 쓰고, **기존 `chat()` 비스트리밍 API 는 그대로** 남겨 두었습니다.
+- `MainActivity`: AI 말풍선을 먼저 만들고 조각마다 `ui.post` 로 이어 붙이며, 완료 시 엔진의 최종 답으로 한 번 맞춥니다.
+  상태줄은 `답변 생성 중… (N토큰)` → 완료 후 모델·기억 요약으로 돌아갑니다.
+- C ABI `rma_chat_stream(agent, msg, callback, user)` 도 같은 기능을 제공합니다.
 
 ### 모델 파일 넣기 (APK 에 300MB 를 넣지 않습니다)
 
@@ -305,6 +339,14 @@ char *g = rma_stock_judge(a, "{\"symbol\":\"005930\",\"price\":82000}");
 rma_agent_free(a);
 ```
 
+스트리밍(C ABI):
+
+```c
+static void on_tok(const char *chunk, void *user) { fputs(chunk, stdout); fflush(stdout); }
+char *r = rma_chat_stream(a, "오늘 기분 어때?", on_tok, NULL);  /* UTF-8 조각마다 on_tok */
+rma_string_free(r);
+```
+
 `cdylib`(안드로이드/리눅스) + `staticlib`(정적 링크) 모두 생성됩니다. 모든 진입점은 `catch_unwind` 로
 패닉이 FFI 경계를 넘지 않게 감쌌습니다(단, `panic=abort` 로 링크한 안드로이드 빌드에서는 프로세스 보호만).
 
@@ -314,19 +356,20 @@ rma_agent_free(a);
 
 | 항목 | 결과 |
 |------|------|
-| `cargo test` | **54개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/변환기↔엔진 로짓 교차검증) |
-| `./gradlew testDebugUnitTest` | **25개 통과** (의도 라우팅, 성장 포맷, JSON, 네이버 URL/문자셋, 엔진 폴백) |
-| `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.8MB**, `lib/arm64-v8a/librma_agent.so` 포함 |
+| `cargo test` | **79개 통과** (포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어 matvec 동일성·스트리밍 조각·UTF-8 스트림) |
+| `./gradlew testDebugUnitTest` | **40개 통과** (의도 라우팅, 성장 포맷, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼) |
+| `./gradlew assembleDebug` | 성공, `app-debug.apk` **1.8MB**(1,886,377바이트), `lib/arm64-v8a/librma_agent.so`(981,784바이트) 포함 |
 | 실제 모델 변환 | Qwen2.5-0.5B-Instruct 988MB bf16 → **281.9MB** `.rma300` (67초) |
-| 실제 모델 추론 (PC) | 영어/한국어 ChatML 생성 정상 (1초/토큰) |
-| JNI 경계 (호스트 JVM) | `System.loadLibrary` → open/chat/learnHtml/growth/memory/stock/feedback/deviceFacts 전부 정상, 실제 모델 로드 후 대화까지 확인 |
-| 실기기 | **미검증** — 이 환경에 adb/에뮬레이터가 없어 APK 설치·실행은 확인하지 못했습니다. arm64 `.so` ELF(machine 183)와 JNI 심볼 존재는 확인. |
+| 실제 모델 추론 (PC) | 영어/한국어 ChatML 생성 정상 — 575 → **112 ms/토큰** (2코어, v1.0.2) |
+| JNI 경계 (호스트 JVM) | open/chat/learnHtml/growth/memory/stock/feedback/deviceFacts 정상 + **nativeChatStream 72조각 콜백**, 콜백이 예외를 던져도 엔진은 최종 JSON 반환 |
+| 실기기 | **미검증** — 이 환경에 adb/에뮬레이터가 없어 APK 설치·실행은 확인하지 못했습니다. arm64 `.so` ELF(machine 183)와 JNI 심볼(`nativeChatStream`) 존재는 확인. |
 
 ### 알려진 제약
 
 - 토크나이저 전처리 분할은 GPT-2/Qwen 정규식을 **근사**한 것입니다(정규식 크레이트 없이 문자 분류). 일반 텍스트는
   동일하게 동작하지만, 특수 공백/기호 조합에서 토큰 경계가 달라질 수 있습니다.
-- 추론은 SIMD·멀티스레드 없는 스칼라 구현입니다(`std` only). 속도가 필요하면 `quant::dot_q4` 가 확장 지점입니다.
+- 추론 커널은 아직 **SIMD(ARM NEON) 없이 스칼라**입니다. 멀티스레드 `matvec` 로 2코어에서 5배까지 올렸고,
+  다음 확장 지점은 `quant::dot_q4` 의 NEON 내적입니다(그 전까지는 스레드 수가 가장 큰 손잡이).
 - 안드로이드 빌드는 NDK `libunwind` 가 없는 부분 설치 환경을 위해 `panic=abort` 로 링크합니다.
 - `.rma300`(282MB)은 저장소에 커밋하지 않습니다(`.gitignore`). 변환 스크립트로 직접 만드세요.
 - 모델 라이선스는 원 모델(Qwen2.5-0.5B-Instruct, Apache-2.0)을 따릅니다.
