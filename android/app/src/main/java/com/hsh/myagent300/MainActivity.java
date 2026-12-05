@@ -1,6 +1,7 @@
 package com.hsh.myagent300;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -83,6 +84,8 @@ public class MainActivity extends Activity {
     private boolean growReceiverOn;
     private TextView memoryText;
     private TextView modelStatus;
+    /** 설정 화면의 어댑터 초기화 안내줄. */
+    private TextView adapterNote;
     private TextView engineInfo;
     private TextView dlStatus;
     private Button brainBtn;
@@ -569,6 +572,21 @@ public class MainActivity extends Activity {
         reload.setAllCaps(false);
         reload.setOnClickListener(x -> loadActiveModel());
         v.addView(reload);
+
+        // LoRA 어댑터 초기화 — 1.0.5 의 `[포토] A2 A2 A2` 폭주 뒤처리
+        Button resetAdapter = new Button(this);
+        resetAdapter.setText("🧹 LoRA 어댑터 초기화 (답이 이상할 때)");
+        resetAdapter.setAllCaps(false);
+        resetAdapter.setOnClickListener(x -> confirmResetAdapter());
+        v.addView(resetAdapter);
+
+        adapterNote = new TextView(this);
+        adapterNote.setTextColor(C_DIM);
+        adapterNote.setTextSize(11);
+        adapterNote.setPadding(dp(4), 0, dp(4), dp(4));
+        adapterNote.setText("스스로 성장이 학습한 가중치(adapter.rmalora)를 지우고 본체 모델만으로 답하게 해요. "
+                + "기억·대화는 그대로이고, 학습 기록은 adapter.rmalora.bak 으로 남깁니다.");
+        v.addView(adapterNote);
 
         // ---------------------------------------------------------- 스스로 성장
         TextView gh = new TextView(this);
@@ -1180,6 +1198,37 @@ public class MainActivity extends Activity {
                     ? "알림 권한 허용 · 스스로 성장 상태가 알림바에 보입니다"
                     : "알림 권한이 없어도 학습은 계속되지만, 상태는 앱 안에서만 보입니다");
         }
+    }
+
+    /**
+     * LoRA 어댑터 초기화 확인 — 학습된 가중치를 지우고 본체 모델만으로 답하게 한다.
+     *
+     * <p>1.0.5 에서 학습률이 너무 세 뉴스 말머리(`[포토] A2 …`)를 그대로 굳혀
+     * "??" 에도 같은 답만 나오던 폰을 위한 뒤처리 버튼이다.
+     */
+    private void confirmResetAdapter() {
+        new AlertDialog.Builder(this)
+                .setTitle("LoRA 어댑터 초기화")
+                .setMessage("학습된 가중치(adapter.rmalora)를 지우고 본체 모델만으로 답하게 합니다.\n\n"
+                        + "· 기억·대화·프로필은 그대로입니다.\n"
+                        + "· 학습 기록은 adapter.rmalora.bak 으로 남깁니다.\n"
+                        + "· 이후 [스스로 성장] 을 켜면 새 설정(안전한 학습률)으로 다시 쌓입니다.")
+                .setPositiveButton("초기화", (d, w) -> {
+                    io.execute(() -> {
+                        String js = engine.resetAdapter();
+                        ui.post(() -> {
+                            boolean ok = js != null && js.contains("\"ok\":true");
+                            Toast.makeText(this,
+                                    ok ? "어댑터를 초기화했어요. 이제 본체 모델 그대로 답합니다."
+                                            : "초기화하지 못했어요(엔진 미연결 또는 저장 오류)",
+                                    Toast.LENGTH_LONG).show();
+                            refreshGrowthAsync();
+                            refreshStatusAsync();
+                        });
+                    });
+                })
+                .setNegativeButton("취소", null)
+                .show();
     }
 
     /** 배터리 최적화 예외 요청 — 화면이 꺼져도 포그라운드 서비스가 살아 있게 한다. */

@@ -132,6 +132,19 @@ public final class AgentEngine {
     }
 
     /**
+     * LoRA 어댑터를 초기화한다(학습된 `adapter.rmalora` → `adapter.rmalora.bak`).
+     * 답이 같은 말로 도배되거나 뉴스 말머리를 학습해 이상해졌을 때 설정 화면에서 쓴다.
+     *
+     * @return {"ok":true,"removed":true,"reply":"…"} 또는 null(엔진 미연결)
+     */
+    public synchronized String resetAdapter() {
+        if (handle == 0) {
+            return null;
+        }
+        return nativeResetAdapter(handle);
+    }
+
+    /**
      * 다음에 스스로 공부할 주제.
      *
      * @return {"ok":true,"topic":"…","source":"pending|chain|seed|seed-cycle"} 또는 null
@@ -229,6 +242,8 @@ public final class AgentEngine {
     private static native String nativeLearnHtml(long handle, String query, String url, String html);
 
     private static native String nativeResetHistory(long handle);
+
+    private static native String nativeResetAdapter(long handle);
 
     private static native String nativeGrowth(long handle);
 

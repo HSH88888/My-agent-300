@@ -1,6 +1,6 @@
 [package]
 name = "rma300"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 description = "My-agent-300: pure-Rust (std only) 300MB-class decoder-only agent engine"
 license = "MIT"

@@ -119,4 +119,31 @@ public class IntentRouterTest {
         assertEquals(IntentRouter.Kind.GROWTH, IntentRouter.route("얼마나 성장했어").kind);
         assertEquals(IntentRouter.Kind.GROWTH, IntentRouter.route("얼마나 컸어?").kind);
     }
+
+    // ------------------------------------------------- 검색 + 기억(1.0.6)
+
+    @Test
+    public void searchAndRememberWithoutNaverRoutesToLearn() {
+        // "네이버" 없이 "OO에 대해서 검색하고 기억해줘" 라고 해도 네이버 학습이다.
+        IntentRouter.Route r = IntentRouter.route("인지에 대해서 검색하고 기억해줘");
+        assertEquals(IntentRouter.Kind.LEARN_NAVER, r.kind);
+        assertEquals("인지", r.query);
+        assertEquals("인지", IntentRouter.selfGrowQuery("인지에 대해서 검색하고 기억해줘"));
+
+        IntentRouter.Route r2 = IntentRouter.route("광합성 검색해서 기억해");
+        assertEquals(IntentRouter.Kind.LEARN_NAVER, r2.kind);
+        assertEquals("광합성", r2.query);
+
+        IntentRouter.Route r3 = IntentRouter.route("업비트 수수료 찾아서 기억해");
+        assertEquals(IntentRouter.Kind.LEARN_NAVER, r3.kind);
+        assertEquals("업비트 수수료", r3.query);
+
+        // "이란" 조사도 뗀다.
+        assertEquals("광합성", IntentRouter.selfGrowQuery("광합성이란 검색해서 기억해"));
+
+        // 기억 안에서 찾는 요청·일반 질문은 그대로 남는다(기존 동작 유지).
+        assertEquals(IntentRouter.Kind.LIST, IntentRouter.route("기억 목록 보여줘").kind);
+        assertEquals(IntentRouter.Kind.CHAT, IntentRouter.route("기억에서 찾아줘").kind);
+        assertEquals(IntentRouter.Kind.CHAT, IntentRouter.route("너 누구야").kind);
+    }
 }

@@ -91,6 +91,10 @@ public final class GrowthFormatter {
         } else {
             sb.append("  아직 학습 전이에요. 이름·규칙을 가르치면 자동으로 쌓입니다.\n");
         }
+        // v1.0.6: 폭주 진단 — 설정의 [어댑터 초기화] 를 권한다.
+        if (JsonUtil.bool(g, "adapter_needs_reset", false)) {
+            sb.append("  ⚠ 어댑터 가중치가 비정상으로 커졌어요. 설정 › 🧹 LoRA 어댑터 초기화를 눌러 주세요.\n");
+        }
         String prof = JsonUtil.str(g, "profile_summary", "");
         if (!prof.isEmpty()) {
             sb.append("👤 프로필\n  ").append(prof).append('\n');

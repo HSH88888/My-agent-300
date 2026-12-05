@@ -83,6 +83,22 @@ public class GrowthFormatterUnitTest {
     }
 
     @Test
+    public void dashboardWarnsWhenAdapterNeedsReset() {
+        // v1.0.6: 폭주 어댑터면 설정의 [어댑터 초기화] 를 권한다.
+        Map<String, Object> g = sample();
+        g.put("adapter_steps", 96.0);
+        g.put("adapter_bytes", 2.4 * 1024 * 1024);
+        g.put("adapter_max_b", 2.4);
+        g.put("adapter_needs_reset", true);
+        String d = GrowthFormatter.dashboard(g);
+        assertTrue(d, d.contains("어댑터 가중치가 비정상"));
+        assertTrue(d, d.contains("LoRA 어댑터 초기화"));
+        // 정상 범위면 경고가 없다.
+        g.put("adapter_needs_reset", false);
+        assertFalse(GrowthFormatter.dashboard(g).contains("비정상"));
+    }
+
+    @Test
     public void dashboardWithoutData() {
         String d = GrowthFormatter.dashboard(new HashMap<>());
         assertTrue(d.contains("성장 데이터가 없어요"));

@@ -48,6 +48,9 @@ public final class IntentRouter {
     private static final String[] STRIP_WORDS = {
         "검색해서 기억해 둬", "검색해서 기억해줘", "검색해서 기억해", "검색해서 알려줘",
         "검색해서 공부해", "검색해서 공부하자", "찾아서 공부해",
+        // v1.0.6: "OO 검색하고 기억해줘" · "OO 찾고 기억해" (네이버 없이)
+        "검색하고 기억해 둬", "검색하고 기억해줘", "검색하고 기억해", "검색하고 알려줘",
+        "찾고 기억해 둬", "찾고 기억해줘", "찾고 기억해",
         "검색해서", "찾아서 기억해 둬", "찾아서 기억해줘", "찾아서 기억해", "찾아서",
         "네이버에서", "네이버에", "네이버로", "네이버", "인터넷에서", "인터넷으로", "인터넷",
         "웹에서", "웹으로", "웹 검색", "웹",
@@ -60,6 +63,8 @@ public final class IntentRouter {
         "학습해 봐", "학습해봐", "학습해", "배워 봐", "배워봐", "배워", "배우자",
         "스스로", "혼자", "알아서", "해 봐",
         "기억해 둬", "기억해줘", "기억해", "저장해",
+        // "인지에 대해서 검색하고 기억해줘" → "인지" (조사 제거)
+        "에 대해서", "에대해서", "대해서", "에 대해", "에대해", "대해",
         "좀", "다시", "빨리"
     };
 
@@ -98,6 +103,17 @@ public final class IntentRouter {
         if (web && (search || low.contains("기억해") || low.contains("학습"))
                 && !low.contains("기억 목록")) {
             String q = extractQuery(t);
+            return q.isEmpty() ? new Route(Kind.SELF_GROW, "", "")
+                    : new Route(Kind.LEARN_NAVER, q, "");
+        }
+        // v1.0.6: "네이버에서" 없이 "OO에 대해서 검색하고 기억해줘" 라고만 해도 네이버 학습이다.
+        boolean remember = low.contains("기억해") || low.contains("기억 하") || low.contains("기억하")
+                || low.contains("학습") || low.contains("저장해");
+        boolean memoryLookup = low.contains("기억에서") || low.contains("기억 중")
+                || low.contains("기억 목록") || low.contains("기억목록");
+        if (search && remember && !memoryLookup
+                && !low.contains("는지") && !low.contains("나요")) {
+            String q = selfGrowQuery(t);
             return q.isEmpty() ? new Route(Kind.SELF_GROW, "", "")
                     : new Route(Kind.LEARN_NAVER, q, "");
         }
@@ -263,10 +279,18 @@ public final class IntentRouter {
         }
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < end; i++) {
+            String w = parts[i];
+            if (i == end - 1) {
+                // 마지막 낱말의 조사("광합성이란" → "광합성", "인지에" → "인지")를 뗀다.
+                w = trimParticle(w);
+                if (w.endsWith("이란") && w.length() >= 3) {
+                    w = w.substring(0, w.length() - 2);
+                }
+            }
             if (i > 0) {
                 sb.append(' ');
             }
-            sb.append(parts[i]);
+            sb.append(w);
         }
         return sb.toString().trim();
     }

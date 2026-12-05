@@ -796,6 +796,27 @@ pub mod jni {
         })
     }
 
+    /// LoRA 어댑터 초기화 — 폭주한 `adapter.rmalora` 를 치우고 `B = 0` 새 어댑터로 바꾼다.
+    /// 설정 화면의 [어댑터 초기화] 버튼이 쓴다. 반환: `{"ok":true,"removed":true,…}`
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeResetAdapter(
+        env: JniEnv,
+        _c: JObject,
+        handle: i64,
+    ) -> JString {
+        chat_guard!(env, {
+            match agent(handle).and_then(|a| {
+                a.inner.lock().ok().map(|mut g| match g.reset_adapter() {
+                    Ok(o) => o.dumps(),
+                    Err(e) => err(&e.to_string()),
+                })
+            }) {
+                Some(s) => s,
+                None => err("agent not open"),
+            }
+        })
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeLearnHtml(
         env: JniEnv,

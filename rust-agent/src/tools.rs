@@ -164,6 +164,8 @@ impl Agent {
             ad.set("steps", Json::Num(a.steps as f64));
             ad.set("trained_tokens", Json::Num(a.trained_tokens as f64));
             ad.set("last_loss", Json::Num(a.last_loss as f64));
+            ad.set("max_b", Json::Num(a.max_abs_b() as f64));
+            ad.set("needs_reset", Json::Bool(a.looks_poisoned()));
             ad.set("bytes", Json::Num(a.file_bytes() as f64));
             ad.set("path", Json::Str(self.adapter_path.display().to_string()));
             o.set("adapter", ad);
@@ -196,6 +198,13 @@ impl Agent {
         o.set("adapter_trained_tokens", Json::Num(tokens as f64));
         o.set("adapter_last_loss", Json::Num(loss as f64));
         o.set("adapter_bytes", Json::Num(bytes as f64));
+        // 폭주 진단 — 이 값이 0.25 를 넘으면 어댑터 초기화를 권한다(v1.0.6).
+        let max_b = self.adapter.as_ref().map(|a| a.max_abs_b()).unwrap_or(0.0);
+        o.set("adapter_max_b", Json::Num(max_b as f64));
+        o.set(
+            "adapter_needs_reset",
+            Json::Bool(self.adapter.as_ref().map(|a| a.looks_poisoned()).unwrap_or(false)),
+        );
         o.set(
             "adapter_present",
             Json::Bool(self.adapter_path.is_file() || steps > 0),
@@ -333,12 +342,16 @@ impl Agent {
         Ok(o)
     }
 
-    /// 웹에서 배운 글을 어댑터 가중치로 1~2스텝 굳힌다(본체는 고정).
+    /// 웹에서 배운 글을 어댑터 가중치로 1스텝 굳힌다(본체는 고정).
+    ///
+    /// v1.0.6: 15만 어휘의 `B` 행을 한 번에 밀어 올리지 않도록 학습량을 줄인다
+    /// (epoch 1 · 타깃 6토큰 · lr 0.0002). 폰에서 5분마다 돌아도 본체를 덮어쓰지 않는다.
     fn train_web_text(&mut self, query: &str, entry: &Entry) -> Option<(String, u64, f32)> {
         let model = self.model.as_ref()?;
         let cfg = LearnConfig {
-            epochs: 2,
-            max_target_tokens: 8,
+            epochs: 1,
+            max_target_tokens: 6,
+            lr: 0.0002,
             ..LearnConfig::default()
         };
         let prompt = format!("{query}이란 무엇인가?");
@@ -370,6 +383,52 @@ impl Agent {
             }
             Err(e) => Some((format!("어댑터 학습 건너뜀 ({e})"), ad.steps, ad.last_loss)),
         }
+    }
+
+    /// 어댑터(`adapter.rmalora`)를 초기화한다.
+    ///
+    /// v1.0.5 에서 학습률이 너무 세 `[포토] A2 A2 A2…` 처럼 출력이 망가진 폰을 위해,
+    /// 설정 화면의 [어댑터 초기화] 가 이 함수를 부른다. 원본은 `adapter.rmalora.bak` 으로
+    /// 남겨 두고 메모리의 어댑터는 `B = 0`(본체와 같은 출력)인 새 상태로 바꾼다.
+    pub fn reset_adapter(&mut self) -> Result<Json> {
+        let path = self.adapter_path.clone();
+        let mut backup = String::new();
+        let mut removed = false;
+        if path.is_file() {
+            let bak = path.with_extension("rmalora.bak");
+            std::fs::rename(&path, &bak)?;
+            backup = bak.display().to_string();
+            removed = true;
+        }
+        let rank = self
+            .adapter
+            .as_ref()
+            .map(|a| a.rank)
+            .filter(|r| *r > 0)
+            .unwrap_or(DEFAULT_RANK);
+        let mut ad = match &self.model {
+            Some(m) => Adapter::new(rank, m.cfg.hidden, m.cfg.vocab_size, &m.cfg.name),
+            None => Adapter::new(rank, 0, 0, ""),
+        };
+        ad.path = Some(path.clone());
+        self.adapter = Some(ad);
+
+        let mut o = Json::obj();
+        o.set("ok", Json::Bool(true));
+        o.set("removed", Json::Bool(removed));
+        o.set("backup", Json::Str(backup));
+        o.set("adapter_steps", Json::Num(0.0));
+        o.set("adapter_bytes", Json::Num(0.0));
+        o.set(
+            "reply",
+            Json::Str(if removed {
+                "어댑터를 초기화했어요. 이제 본체 모델 그대로 답하고, 학습은 처음부터 다시 쌓여요."
+                    .into()
+            } else {
+                "초기화할 어댑터가 없어요. 이미 본체 모델 그대로 동작하고 있어요.".into()
+            }),
+        );
+        Ok(o)
     }
 
     /// 성장 로그(실시간 학습 로그) JSON — 최신부터 limit 개.
@@ -957,6 +1016,7 @@ impl Agent {
         let result: Result<Json> = match tool.as_str() {
             "status" => Ok(self.status()),
             "growth" => Ok(self.growth()),
+            "adapter.reset" | "adapter_reset" => self.reset_adapter(),
             "grow.log" => {
                 let limit = req.f64_at("limit").unwrap_or(20.0) as usize;
                 Ok(self.grow_log_json(limit))
@@ -1300,10 +1360,23 @@ pub fn detect_intent(text: &str) -> Intent {
     let has_search = ["검색", "찾아", "알아봐", "알아봐줘", "조사", "서치"]
         .iter()
         .any(|k| low.contains(k));
-    if has_naver
-        && (has_search || low.contains("기억해") || low.contains("학습"))
-        && !low.contains("기억 목록")
-    {
+    let has_remember = low.contains("기억해")
+        || low.contains("기억 하")
+        || low.contains("기억하")
+        || low.contains("학습")
+        || low.contains("저장해");
+    // 기억 **안에서** 찾는 요청("기억에서 찾아줘", "기억 목록 보여줘")은 검색 학습이 아니다.
+    let memory_lookup = low.contains("기억에서")
+        || low.contains("기억 중")
+        || low.contains("기억 목록")
+        || low.contains("기억목록");
+    // v1.0.6: "네이버에서" 없이 "OO에 대해서 검색하고 기억해줘"라고만 해도 네이버 학습으로 보낸다.
+    let wants_learn = has_search
+        && has_remember
+        && !memory_lookup
+        && !low.contains("는지")
+        && !low.contains("나요");
+    if ((has_naver && (has_search || has_remember)) || wants_learn) && !memory_lookup {
         let q = extract_query(t);
         if q.trim().is_empty() {
             return Intent::SelfGrow { query: String::new() };
@@ -1498,11 +1571,15 @@ fn trim_tail_particle(word: &str) -> String {
 ///
 /// "네이버에서 주식 검색해 줘" 처럼 `해 줘` 가 띄어 써 있어도 검색어만 남긴다.
 /// 마지막에 남은 군더더기(줘/해 줘/좀 …)는 낱말 단위로 한 번 더 걷어 낸다.
+/// v1.0.6: `네이버` 없이 "인지에 대해서 검색하고 기억해줘" 처럼 말해도 `인지` 만 남긴다.
 pub fn extract_query(text: &str) -> String {
     let mut s = text.to_string();
     let drop = [
         "검색해서 기억해 둬", "검색해서 기억해줘", "검색해서 기억해", "검색해서 알려줘",
         "검색해서 공부해", "검색해서 공부하자", "찾아서 공부해",
+        // v1.0.6: "OO 검색하고 기억해줘" · "OO 찾고 기억해" (네이버 없이)
+        "검색하고 기억해 둬", "검색하고 기억해줘", "검색하고 기억해", "검색하고 알려줘",
+        "찾고 기억해 둬", "찾고 기억해줘", "찾고 기억해",
         "검색해서", "찾아서 기억해 둬", "찾아서 기억해줘", "찾아서 기억해", "찾아서",
         "네이버에서", "네이버에", "네이버로", "네이버", "인터넷에서", "인터넷으로", "인터넷",
         "웹에서", "웹으로", "웹 검색", "웹",
@@ -1515,6 +1592,8 @@ pub fn extract_query(text: &str) -> String {
         "학습해 봐", "학습해봐", "학습해", "배워 봐", "배워봐", "배워", "배우자",
         "스스로", "혼자", "알아서", "해 봐",
         "기억해 둬", "기억해줘", "기억해", "저장해",
+        // "인지에 대해서 검색하고 기억해줘" → "인지" (조사 제거)
+        "에 대해서", "에대해서", "대해서", "에 대해", "에대해", "대해",
         "좀", "다시", "빨리",
     ];
     for d in drop {
@@ -1533,7 +1612,16 @@ pub fn extract_query(text: &str) -> String {
             break;
         }
     }
-    let cleaned = parts
+    // 마지막 낱말에 붙은 조사("광합성이란" → "광합성", "인지에" → "인지")를 뗀다.
+    let mut words: Vec<String> = parts.iter().map(|w| w.to_string()).collect();
+    if let Some(last) = words.last_mut() {
+        *last = trim_tail_particle(last);
+        if last.ends_with("이란") && last.chars().count() >= 3 {
+            *last = last.trim_end_matches("이란").to_string();
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    let cleaned = words
         .join(" ")
         .trim_matches(|c: char| c.is_whitespace() || c == ',' || c == '?' || c == '.' || c == '!')
         .to_string();
@@ -1589,6 +1677,68 @@ mod tests {
                 query: "주식".into()
             }
         );
+    }
+
+    #[test]
+    fn search_and_remember_without_naver_routes_to_learn() {
+        // v1.0.6: "네이버에서" 없이도 검색 + 기억 요청은 네이버 학습이다.
+        assert_eq!(
+            detect_intent("인지에 대해서 검색하고 기억해줘"),
+            Intent::NaverLearn {
+                query: "인지".into()
+            }
+        );
+        assert_eq!(
+            detect_intent("광합성 검색해서 기억해"),
+            Intent::NaverLearn {
+                query: "광합성".into()
+            }
+        );
+        assert_eq!(
+            detect_intent("업비트 수수료 찾아서 기억해"),
+            Intent::NaverLearn {
+                query: "업비트 수수료".into()
+            }
+        );
+        assert_eq!(extract_query("인지에 대해서 검색하고 기억해줘"), "인지");
+        assert_eq!(extract_query("광합성이란 검색해서 기억해"), "광합성");
+        // 기억 안에서 찾는 요청·일반 질문은 그대로 남는다(기존 동작 유지).
+        assert_eq!(detect_intent("기억 목록 보여줘"), Intent::MemoryList);
+        assert_eq!(detect_intent("기억에서 찾아줘"), Intent::Chat);
+        assert_eq!(detect_intent("오늘 뭐 하지"), Intent::Chat);
+        assert_eq!(detect_intent("너 누구야"), Intent::Chat);
+    }
+
+    #[test]
+    fn reset_adapter_clears_weights_and_keeps_model() {
+        let d = tmpdir("adapter-reset");
+        let mut a = Agent::open(&d).unwrap();
+        a.load_model("tests/fixtures/tiny.rma300").unwrap();
+        a.chat("이제부터 귀요미야").unwrap();
+        let path = d.join(crate::adapter::ADAPTER_FILE);
+        assert!(path.is_file());
+        assert!(a.adapter.as_ref().unwrap().steps > 0);
+
+        let j = Json::parse(&a.dispatch("{\"tool\":\"adapter.reset\"}")).unwrap();
+        assert_eq!(j.get("ok").unwrap().as_bool(), Some(true));
+        assert_eq!(j.get("removed").unwrap().as_bool(), Some(true));
+        assert!(!path.is_file(), "어댑터 파일은 치워진다");
+        assert!(d.join("adapter.rmalora.bak").is_file(), "원본은 남긴다");
+        assert_eq!(a.adapter.as_ref().unwrap().steps, 0);
+        assert_eq!(a.adapter.as_ref().unwrap().max_abs_b(), 0.0);
+        assert!(a.model.is_some(), "본체 모델은 그대로다");
+
+        // 모델이 없으면 빈 어댑터 — 다시 불러도 오류 없이 동작한다.
+        let d2 = tmpdir("adapter-reset-empty");
+        let mut b = Agent::open(&d2).unwrap();
+        let j2 = Json::parse(&b.dispatch("{\"tool\":\"adapter.reset\"}")).unwrap();
+        assert_eq!(j2.get("removed").unwrap().as_bool(), Some(false));
+        assert_eq!(
+            b.growth().get("adapter_steps").unwrap().as_i64(),
+            Some(0)
+        );
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
     }
 
     #[test]
@@ -2026,6 +2176,98 @@ mod tests {
         assert_eq!(a.store.len(), 0);
         assert_eq!(a.store.grow_log().len(), 1);
         assert_eq!(a.store.grow_log()[0].status, "error");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 1.0.6 스모크 — 스스로 성장을 3번 연속 돌려 어댑터를 48스텝 이상 쌓은 뒤에도
+    /// (1) 뉴스 말머리가 기억에 남지 않고 (2) 적용되는 로짓 변화가 1.2를 넘지 않으며
+    /// (3) `B` 가중치가 국소 폭주하지 않는지 확인한다.
+    ///
+    /// 실제 한국어 출력 확인은 `examples/grow_smoke.rs` 가 진짜 0.5B 모델로 한다
+    /// (tiny 픽스처는 어휘 514개 난수 모델이라 문장을 만들지 못한다).
+    #[test]
+    fn long_growth_training_keeps_adapter_bounded() {
+        let d = tmpdir("grow-smoke");
+        let mut a = Agent::open(&d).unwrap();
+        a.load_model("tests/fixtures/tiny.rma300").unwrap();
+        // 말머리([포토]·[속보])가 붙은 뉴스 문서 — v1.0.5 폭주의 씨앗
+        let news = |n: usize| {
+            format!(
+                "<html><head><title>[포토] A2 테스트 뉴스 {n} - 연합뉴스</title></head><body>\
+                 <p>[속보] A2 A2 A2 반복하던 기사 본문입니다. 오늘 날씨가 매우 맑습니다.</p>\
+                 <p>[단독] 인지 기능을 시험하는 두 번째 문장입니다. 내일은 비가 옵니다.</p>\
+                 <p>세 번째 문장은 모델 학습용으로 충분히 긴 한국어 문장입니다.</p></body></html>"
+            )
+        };
+        for i in 0..3 {
+            let js = a.dispatch(&format!(
+                "{{\"tool\":\"self_grow.step\",\"query\":\"A2 테스트 {}\",\"url\":\"https://x/{}\",\"html\":{},\"source\":\"seed\"}}",
+                i,
+                i,
+                crate::json::quote(&news(i))
+            ));
+            let j = Json::parse(&js).unwrap();
+            assert_eq!(j.get("ok").unwrap().as_bool(), Some(true), "{js}");
+            assert_eq!(j.get("status").unwrap().as_str(), Some("learned"), "{js}");
+        }
+        assert_eq!(a.store.len(), 3);
+        for e in a.store.entries() {
+            assert!(
+                !e.title.contains("[포토]") && !e.title.contains("[속보]"),
+                "{}",
+                e.title
+            );
+            assert!(
+                e.facts
+                    .iter()
+                    .all(|f| !f.contains("[포토]") && !f.contains("[속보]")),
+                "{:?}",
+                e.facts
+            );
+        }
+
+        // 3 걸음 × 최대 6토큰 = 18스텝. 48스텝까지 더 돌려 v1.0.5 의 16스텝 조건을 넘긴다.
+        {
+            let model = a.model.as_ref().unwrap();
+            let ad = a.adapter.as_mut().unwrap();
+            let cfg = LearnConfig {
+                epochs: 5,
+                max_target_tokens: 6,
+                lr: 0.0002,
+                weight_decay: 0.01,
+                grad_clip: 1.0,
+            };
+            while ad.steps < 48 {
+                ad.learn_pair(model, "A2 테스트", "오늘 날씨가 매우 맑습니다.", &cfg)
+                    .unwrap();
+            }
+        }
+        let ad = a.adapter.as_ref().unwrap();
+        assert!(ad.steps >= 48, "{}", ad.steps);
+        // 안전한 학습률에서는 B 가 커지지 않는다(폰에 폭주로 남을 값이 아니다).
+        assert!(ad.max_abs_b() < 0.05, "max|B| = {}", ad.max_abs_b());
+        assert!(!ad.looks_poisoned());
+
+        // 어떤 hidden state 에서도 적용되는 로짓 변화는 ±1.2 를 넘지 않는다.
+        let model = a.model.as_ref().unwrap();
+        let mut s = Session::new(model, model.cfg.max_seq);
+        let mut logits = Vec::new();
+        for t in model.tok.encode("안녕") {
+            s.forward_into(t, &mut logits).unwrap();
+        }
+        let h = s.last_hidden().to_vec();
+        let delta = ad.delta(&h);
+        let max_delta = delta.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(max_delta <= crate::adapter::MAX_DELTA + 1e-5, "{max_delta}");
+        assert!(
+            delta
+                .iter()
+                .all(|x| *x < crate::adapter::MAX_DELTA - 1e-4),
+            "클램프에 걸릴 만큼 커지지 않았다"
+        );
+        // 대화 경로가 예외 없이 답한다(모델 문장은 tiny 픽스처라 규칙 답으로 떨어져도 된다).
+        assert!(!a.chat("안녕").unwrap().text.trim().is_empty());
+        assert!(!a.chat("??").unwrap().text.trim().is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 

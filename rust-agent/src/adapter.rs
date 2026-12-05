@@ -30,6 +30,14 @@ pub const MAGIC: [u8; 8] = *b"RMALORA\0";
 pub const FORMAT_VERSION: u32 = 1;
 /// 모바일에서도 부담 없는 기본 랭크.
 pub const DEFAULT_RANK: usize = 4;
+/// 한 토큰 로짓에 어댑터가 더할 수 있는 최대 크기.
+///
+/// 본체(1.5B)의 로짓 스케일(보통 ±10)에 비해 작은 값이라, 어댑터가 아무리
+/// 학습돼도 한국어 출력 능력 자체를 덮어쓰지 못한다. v1.0.5 에서 lr 0.01 로
+/// 16스텝 만에 `[포토] A2 A2 A2…` 로 폭주한 뒤의 안전장치다.
+pub const MAX_DELTA: f32 = 1.2;
+/// 이보다 큰 `B` 가중치는 폭주한 어댑터로 본다(정상 학습으로는 도달하지 않는 값).
+pub const POISON_MAX_B: f32 = 0.25;
 
 #[derive(Debug, Clone)]
 pub struct Adapter {
@@ -72,9 +80,11 @@ impl Default for LearnConfig {
             // 스텝(역전파)은 싸고 forward 만 비싸다. epoch 를 늘려 loss 를 확실히 낮춘다.
             epochs: 8,
             max_target_tokens: 12,
-            lr: 0.01,
+            // v1.0.6: 15만 어휘의 `B` 행을 몇 스텝 만에 키워 본체를 덮어쓰지 않도록
+            // 학습률을 1/33 로 낮추고 그래디언트 클리핑도 조인다(0.01 → 0.0003).
+            lr: 0.0003,
             weight_decay: 0.01,
-            grad_clip: 5.0,
+            grad_clip: 1.0,
         }
     }
 }
@@ -159,6 +169,9 @@ impl Adapter {
     }
 
     /// 로짓에 `scale · B(A·h)` 를 더한다. 차원이 맞지 않으면 아무것도 하지 않는다.
+    ///
+    /// 더하는 값은 토큰마다 `[-MAX_DELTA, +MAX_DELTA]` 로 클램프한다. 어댑터 가중치가
+    /// 어떻게 폭주해도 본체 1.5B 의 한국어 로짓을 압도하지 못하게 하는 마지막 방어선이다.
     pub fn apply(&self, h: &[f32], logits: &mut [f32]) {
         if self.is_empty() || h.len() != self.in_dim || logits.len() != self.out_dim {
             return;
@@ -171,8 +184,33 @@ impl Adapter {
             for j in 0..self.rank {
                 s += row[j] * z[j];
             }
-            logits[v] += self.scale * s;
+            logits[v] += clamp_delta(self.scale * s);
         }
+    }
+
+    /// `B` 가중치 절댓값의 최대. 폭주 판정에 쓴다.
+    pub fn max_abs_b(&self) -> f32 {
+        self.b.iter().fold(0f32, |m, x| m.max(x.abs()))
+    }
+
+    /// v1.0.5 처럼 `scale == 1.0` 인데 `B` 가 비정상적으로 큰 어댑터인가.
+    pub fn looks_poisoned(&self) -> bool {
+        self.scale >= 1.0 && self.max_abs_b() > POISON_MAX_B
+    }
+
+    /// 폭주한 가중치를 버리고 `B = 0`(출력 변화 없음)인 상태로 되돌린다.
+    /// 학습 카운터·Adam 상태도 초기화해 성장 표시가 실제와 맞게 한다.
+    pub fn sanitize(&mut self) {
+        self.b.iter_mut().for_each(|x| *x = 0.0);
+        self.m_b.iter_mut().for_each(|x| *x = 0.0);
+        self.v_b.iter_mut().for_each(|x| *x = 0.0);
+        self.m_a.iter_mut().for_each(|x| *x = 0.0);
+        self.v_a.iter_mut().for_each(|x| *x = 0.0);
+        self.t = 0;
+        self.steps = 0;
+        self.trained_tokens = 0;
+        self.last_loss = 0.0;
+        self.scale = 1.0;
     }
 
     /// 어댑터만의 출력(테스트·설명용).
@@ -361,10 +399,10 @@ impl Adapter {
             + self.b.len() * 4) as u64
     }
 
-    /// 저장된 파일 크기(없으면 저장될 크기).
+    /// 저장된 파일 크기(파일이 없으면 0).
     pub fn file_bytes(&self) -> u64 {
         match &self.path {
-            Some(p) => fs::metadata(p).map(|m| m.len()).unwrap_or_else(|_| self.encoded_len()),
+            Some(p) => fs::metadata(p).map(|m| m.len()).unwrap_or(0),
             None => self.encoded_len(),
         }
     }
@@ -428,7 +466,7 @@ impl Adapter {
         for _ in 0..out_dim * rank {
             b.push(r.f32()?);
         }
-        Ok(Adapter {
+        let mut ad = Adapter {
             m_a: vec![0f32; a.len()],
             v_a: vec![0f32; a.len()],
             m_b: vec![0f32; b.len()],
@@ -443,9 +481,18 @@ impl Adapter {
             steps,
             trained_tokens,
             last_loss,
-            path: Some(path),
+            path: Some(path.clone()),
             t: 0,
-        })
+        };
+        // v1.0.5 폰에 남아 있는 폭주 어댑터는 읽는 즉시 안전 초기화한다.
+        // 원본은 `adapter.rmalora.bak` 으로 남겨 두고, 파일도 깨끗한 상태로 덮어쓴다.
+        if ad.looks_poisoned() {
+            let bak = path.with_extension("rmalora.bak");
+            let _ = fs::copy(&path, &bak);
+            ad.sanitize();
+            let _ = ad.save(&path);
+        }
+        Ok(ad)
     }
 
     /// 사람이 읽는 한 줄 요약.
@@ -457,6 +504,19 @@ impl Adapter {
             self.last_loss,
             self.file_bytes() as f64 / (1024.0 * 1024.0)
         )
+    }
+}
+
+/// 어댑터가 로짓에 더하는 값을 안전 범위로 가둔다.
+pub fn clamp_delta(d: f32) -> f32 {
+    if !d.is_finite() {
+        0.0
+    } else if d > MAX_DELTA {
+        MAX_DELTA
+    } else if d < -MAX_DELTA {
+        -MAX_DELTA
+    } else {
+        d
     }
 }
 
@@ -639,5 +699,85 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         assert!(diff > 1e-4, "Session 이 어댑터를 적용해야 한다 ({diff})");
+    }
+
+    // ------------------------------------------------ v1.0.6: 폭주 방지 안전장치
+
+    #[test]
+    fn apply_clamps_huge_adapter_output() {
+        let m = fixture();
+        let mut ad = Adapter::new(4, m.cfg.hidden, m.cfg.vocab_size, &m.cfg.name);
+        // v1.0.5 에서 폭주한 상태를 그대로 흉내 낸다(B 1000, scale 1.0)
+        ad.b.iter_mut().for_each(|x| *x = 1000.0);
+        let h: Vec<f32> = (0..m.cfg.hidden).map(|i| 1.0 + i as f32 * 0.01).collect();
+        let base = m.logits(&h).unwrap();
+        let mut with = base.clone();
+        ad.apply(&h, &mut with);
+        let mut max_delta = 0f32;
+        for (a, b) in base.iter().zip(with.iter()) {
+            let d = b - a;
+            assert!(d.abs() <= MAX_DELTA + 1e-5, "delta {d} > {MAX_DELTA}");
+            max_delta = max_delta.max(d.abs());
+        }
+        assert!(max_delta > MAX_DELTA * 0.5, "글램프는 걸리되 0으로 죽지는 않는다: {max_delta}");
+        // 어댑터만의 출력도 같은 범위다.
+        let d = ad.delta(&h);
+        assert!(d.iter().all(|x| x.abs() <= MAX_DELTA + 1e-5));
+    }
+
+    #[test]
+    fn heavy_training_never_exceeds_delta_limit() {
+        let m = fixture();
+        let mut ad = Adapter::new(4, m.cfg.hidden, m.cfg.vocab_size, &m.cfg.name);
+        // 일부러 위험한 학습률로 여러 번 돌려도 적용되는 delta 는 제한을 넘지 않는다.
+        let cfg = LearnConfig {
+            epochs: 40,
+            max_target_tokens: 6,
+            lr: 0.05,
+            weight_decay: 0.01,
+            grad_clip: 1000.0,
+        };
+        for _ in 0..3 {
+            let _ = ad.learn_pair(&m, "the hi", "hi there hello", &cfg).unwrap();
+        }
+        assert!(ad.steps >= 48, "학습 스텝이 48 이상이어야 한다: {}", ad.steps);
+        let h: Vec<f32> = (0..m.cfg.hidden).map(|i| 1.0 + i as f32 * 0.01).collect();
+        let d = ad.delta(&h);
+        let max = d.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(max <= MAX_DELTA + 1e-5, "delta {max} > {MAX_DELTA}");
+    }
+
+    #[test]
+    fn poisoned_adapter_is_reset_on_load() {
+        let m = fixture();
+        let d = tmpdir("poison");
+        let path = d.join(ADAPTER_FILE);
+        let mut ad = Adapter::new(4, m.cfg.hidden, m.cfg.vocab_size, &m.cfg.name);
+        ad.steps = 16;
+        ad.last_loss = 1.0;
+        // v1.0.5 폰에 남아 있는 폭주 어댑터
+        ad.b.iter_mut().for_each(|x| *x = 3.0);
+        assert!(ad.looks_poisoned());
+        ad.save(&path).unwrap();
+
+        let loaded = Adapter::load(&path).unwrap();
+        assert_eq!(loaded.max_abs_b(), 0.0, "B 는 0으로 초기화된다");
+        assert_eq!(loaded.steps, 0);
+        assert!(!loaded.looks_poisoned());
+        assert!(d.join("adapter.rmalora.bak").is_file(), "원본은 .bak 로 남는다");
+        // 다시 읽어도 깨끗한 상태가 유지된다(파일을 덮어썼다).
+        let again = Adapter::load(&path).unwrap();
+        assert_eq!(again.max_abs_b(), 0.0);
+
+        // 정상 범위의 어댑터는 건드리지 않는다.
+        let path2 = d.join("ok.rmalora");
+        let mut ok = Adapter::new(4, m.cfg.hidden, m.cfg.vocab_size, &m.cfg.name);
+        ok.b.iter_mut().for_each(|x| *x = 0.01);
+        ok.steps = 48;
+        ok.save(&path2).unwrap();
+        let back = Adapter::load(&path2).unwrap();
+        assert_eq!(back.steps, 48);
+        assert!((back.max_abs_b() - 0.01).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&d);
     }
 }

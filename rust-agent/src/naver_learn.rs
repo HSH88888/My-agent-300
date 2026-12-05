@@ -469,6 +469,65 @@ fn collapse_ws(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// 뉴스 말머리로 쓰이는 대표 괄호 태그.
+pub const NEWS_TAGS: &[&str] = &[
+    "포토", "사진", "단독", "속보", "영상", "그래픽", "인터뷰", "종합", "특보", "화보",
+    "카툰", "만평", "단신", "현장", "1보", "2보", "긴급", "포토뉴스", "뉴시스", "연합뉴스",
+    "NOW", "LIVE", "속보영상", "이슈", "사설", "칼럼", "기고", "포토·영상",
+];
+
+/// 기사 제목·문장 앞의 말머리(`[포토]`, `[속보]`, `[단독]` …)를 랜다.
+///
+/// v1.0.5 에서는 `[포토] A2 …` 같은 뉴스 제목이 그대로 기억·LoRA 학습 타깃에 들어가
+/// 모델이 `A2` 를 되풀이했다. 저장·학습 전에 이 함수를 거친다.
+pub fn strip_news_prefixes(s: &str) -> String {
+    let mut rest = s.trim();
+    // 앞쪽에 붙은 괄호 말머리를 반복해서 걷워 낸다(짧은 괄호는 모두 말머리로 본다).
+    loop {
+        let t = rest.trim_start();
+        if !t.starts_with('[') {
+            rest = t;
+            break;
+        }
+        let Some(end) = t.find(']') else { break };
+        let tag = &t[1..end];
+        let short = tag.chars().count() <= 8 && !tag.contains('[') && !tag.contains(']');
+        if !short {
+            rest = t;
+            break;
+        }
+        rest = &t[end + 1..];
+    }
+    // 문장 중간에 남은 알려진 말머리도 제거한다(기사 목록을 문장으로 합친 경우).
+    let mut out = String::with_capacity(rest.len());
+    let mut i = 0usize;
+    while let Some(p) = rest[i..].find('[') {
+        let start = i + p;
+        out.push_str(&rest[i..start]);
+        let Some(rel_end) = rest[start..].find(']') else {
+            out.push_str(&rest[start..]);
+            i = rest.len();
+            break;
+        };
+        let end = start + rel_end;
+        let tag = &rest[start + 1..end];
+        let known = NEWS_TAGS.iter().any(|k| k.eq_ignore_ascii_case(tag));
+        if known {
+            out.push(' ');
+        } else {
+            out.push_str(&rest[start..=end]);
+        }
+        i = end + 1;
+        if i >= rest.len() {
+            break;
+        }
+    }
+    if i < rest.len() {
+        out.push_str(&rest[i..]);
+    }
+    collapse_ws(&out)
+}
+
 pub fn extract_title(html: &str) -> String {
     let low = html.to_ascii_lowercase();
     if let Some(s) = low.find("<title") {
@@ -621,7 +680,7 @@ pub fn build_entry(query: &str, url: &str, html: &str, max_facts: usize) -> Resu
         return Err(Error::Unsupported("학습 주제가 비었습니다".into()));
     }
     let title = {
-        let t = extract_title(html);
+        let t = strip_news_prefixes(&extract_title(html));
         if t.is_empty() {
             query.to_string()
         } else {
@@ -641,7 +700,11 @@ pub fn build_entry(query: &str, url: &str, html: &str, max_facts: usize) -> Resu
             "페이지에 읽을 내용이 거의 없습니다(빈 글).".into(),
         ));
     }
-    let facts = rank_sentences(&text, query, max_facts.max(1));
+    let facts: Vec<String> = rank_sentences(&text, query, max_facts.max(1))
+        .into_iter()
+        .map(|f| strip_news_prefixes(&f))
+        .filter(|f| !f.is_empty())
+        .collect();
     if facts.is_empty() {
         return Err(Error::Format(
             "페이지에서 사실을 추출하지 못했습니다(자바스크립트로만 렌더링되는 페이지일 수 있어요)".into(),
@@ -801,6 +864,43 @@ mod tests {
         let answer = st.answer_from_memory("서울 날씨").unwrap();
         assert!(answer.contains("서울"));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    // ------------------------------------------------ v1.0.6: 뉴스 말머리 정제
+
+    #[test]
+    fn news_prefixes_are_stripped() {
+        assert_eq!(strip_news_prefixes("[포토] 부산 불꽃축제 현장"), "부산 불꽃축제 현장");
+        assert_eq!(strip_news_prefixes("[속보][단독] 삼성전자 실적 발표"), "삼성전자 실적 발표");
+        assert_eq!(
+            strip_news_prefixes("  [포토]  [영상]  제주 눈 내려  "),
+            "제주 눈 내려"
+        );
+        // 알려진 말머리는 문장 중간에서도 사라진다.
+        assert_eq!(
+            strip_news_prefixes("목록: [포토] 도쿄 야경 [속보] 전국 폭설"),
+            "목록: 도쿄 야경 전국 폭설"
+        );
+        // 말머리가 아닌 괄호는 남긴다.
+        assert_eq!(strip_news_prefixes("이 문장은 [참고] 로 남는다"), "이 문장은 [참고] 로 남는다");
+        // 말머리가 없으면 그대로(공백만 정리)
+        assert_eq!(strip_news_prefixes("부산 날씨"), "부산 날씨");
+    }
+
+    #[test]
+    fn build_entry_strips_news_prefixes_from_title_and_facts() {
+        let html = "<html><head><title>[포토] 부산 불꽃축제 - 연합뉴스</title></head><body>\
+            <p>[포토] 부산 불꽃축제가 해운대에서 열렸습니다.</p>\
+            <p>[속보] 광안대로 일부가 통제 중입니다.</p></body></html>";
+        let e = build_entry("부산 불꽃축제", "https://x", html, 4).unwrap();
+        assert!(!e.title.contains("[포토]"), "{}", e.title);
+        assert!(e.title.starts_with("부산 불꽃축제"), "{}", e.title);
+        assert!(
+            e.facts.iter().all(|f| !f.contains("[포토]") && !f.contains("[속보]")),
+            "{:?}",
+            e.facts
+        );
+        assert!(!e.summary.contains("[포토]"), "{}", e.summary);
     }
 
     #[test]

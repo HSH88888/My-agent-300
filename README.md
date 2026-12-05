@@ -26,7 +26,7 @@
 ```bash
 # 빌드 & 테스트 (외부 크레이트 0개, 오프라인 빌드 가능)
 cd rust-agent
-cargo test                 # 112개 테스트
+cargo test                 # 120개 테스트
 cargo build --release      # agent-cli + librma300.{so,a}
 
 # 모델 변환 (약 282MB .rma300 생성, torch/safetensors 불필요 — numpy 만 사용)
@@ -277,7 +277,7 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
 | **대화** | 로컬 엔진과 대화(모델 없으면 규칙/기억 모드). 입력줄 **🎤 버튼으로 말해서 입력**(기기 음성 인식, 한국어)하고, **답변 말풍선이 먼저 생기고 토큰이 나오는 대로 채워지며**, 상태줄에 `답변 생성 중… (N토큰 · X.X tok/s)` 이 표시됩니다. 완료되면 말풍선 아래에 `N토큰 · X.X tok/s · 모델 크기 · 기억 N건` 메타 줄이 남습니다. "네이버에서 OO 검색해서 기억해 둬" → 자동 학습 후 답변. 최근 20줄은 `chat.log` 에 남습니다. |
 | **성장** | 처음 vs 지금(기억 수·용량·증가분), 네이버 학습/폰 정보/교정 건수, 성장 타임라인, **폰 정보 갱신**(기기·OS·화면·언어·설치 앱 목록 스냅샷) |
 | **기억** | 저장된 기억 목록(종류/요약/id), 교정 입력(자기 개선) |
-| **설정** | **뇌 파일 원클릭 받기**(269MB 5조각→합치기→SHA-256 검증→자동 연결) / `.rma300` 파일 선택(SAF) / URL 다운로드 / 모델 다시 읽기, 외부 앱 연동 스위치와 방법 안내, 엔진 정보 |
+| **설정** | **뇌 파일 원클릭 받기**(269MB 5조각→합치기→SHA-256 검증→자동 연결) / `.rma300` 파일 선택(SAF) / URL 다운로드 / 모델 다시 읽기, **🧹 LoRA 어댑터 초기화**(답이 이상할 때 — `adapter.rmalora` 삭제·백업), 스스로 성장 주기·배터리, 외부 앱 연동 스위치와 방법 안내, 엔진 정보 |
 
 ### 음성 입력 · tok/s 표시 · 상주 워커 · NEON (v1.0.3)
 
@@ -392,6 +392,47 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
   (주제가 없으면 [스스로 성장] 안내 + 다음 주제, 앱은 서비스를 켭니다).
 - `"네이버에서 양자컴퓨터 공부해"` 처럼 주제가 있으면 그 주제 학습(`Intent::NaverLearn`).
 - `"성장 현황"` · `"얼마나 성장했어"` · `"얼마나 컸어?"` 는 그대로 `Growth`(테스트로 고정, 러스트·자바 같은 규칙).
+
+### LoRA 폭주 수정 · 검색 명령 인식 (v1.0.6)
+
+**원인 — `[포토] A2 A2 A2…` 폭주**
+
+1. **학습률이 너무 셌습니다.** `LearnConfig::default()` 의 `lr = 0.01` 은 15만 어휘의 `B`(vocab×rank) 행을
+   16스텝 만에 키워, `A2`·`[포토]` 같은 토큰의 로짓이 본체 1.5B 를 덮어썼습니다(`"??"` 에도 `A2` 만).
+2. **뉴스 말머리를 그대로 학습했습니다.** `naver_learn` 이 `[포토]`, `[속보]`, `[단독]` 같은 제목 말머리를
+   기억·LoRA 학습 타깃에 넣었습니다.
+
+**수정**
+
+- `LearnConfig::default()` — `lr 0.01 → 0.0003`, `grad_clip 5.0 → 1.0`. `self_grow_step` 의
+  `train_web_text` 는 **epoch 1 · 타깃 6토큰 · lr 0.0002** 로 더 보수적으로(5분마다 돌아도 본체 보존).
+- `Adapter::apply()` — 토큰마다 더하는 `scale·B(A·h)` 를 **`±1.2`(`MAX_DELTA`)로 클램프**.
+  어댑터 가중치가 어떻게 폭주해도 본체 한국어 출력을 압도하지 못하는 마지막 방어선입니다.
+- `Adapter::load()` — `scale ≥ 1.0` 이고 `max|B| > 0.25` 인 어댑터를 **폭주로 판정해 자동 초기화**
+  (`B=0`, 원본은 `adapter.rmalora.bak`). v1.0.5 폰에 이미 남아 있는 어댑터도 읽는 즉시 무력화됩니다.
+- **`adapter.reset` 도구 + JNI `nativeResetAdapter` + 설정 화면 `[🧹 LoRA 어댑터 초기화]`** — 확인 대화상자 뒤
+  `adapter.rmalora` → `adapter.rmalora.bak` 으로 옮기고 `B=0` 새 어댑터로 바꿉니다(기억·대화·프로필은 그대로).
+- `naver_learn::strip_news_prefixes()` — `[포토]·[사진]·[단독]·[속보]·[영상]·[종합]…` 괄호 말머리를
+  **제목·사실·요약에서 제거**(저장과 LoRA 학습 타깃 모두). `"[포토] 부산 불꽃축제"` → `"부산 불꽃축제"`.
+- 성장 JSON 에 `adapter_max_b` · `adapter_needs_reset` 를 추가해 폭주 여부를 숫자로 볼 수 있습니다.
+
+**검색 명령 인식**
+
+- `"네이버에서"` 없이 **`"OO에 대해서 검색하고 기억해줘"`** · `"OO 검색해서 기억해"` · `"OO 찾아서 기억해"` 도
+  `NaverLearn` 으로 라우팅합니다(러스트 `detect_intent` · 자바 `IntentRouter` 같은 규칙).
+- 조사 `에 대해서 · 대해 · 이란` 을 떼어 **핵심 검색어만** 남깁니다 — `"인지에 대해서 검색하고 기억해줘"` → `"인지"`.
+- 기억 **안에서** 찾는 요청(`"기억에서 찾아줘"`)과 일반 질문은 그대로 대화로 남습니다.
+
+**실측 (0.5B Q4, 2코어 컨테이너)**
+
+| 확인 | 결과 |
+|------|------|
+| 학습 전 `안녕` | `안녕하세요! 어떻게 도와드릴까요?` |
+| `[포토] A2 …` 뉴스 HTML 로 `self_grow.step` 3회(18스텝) | 3건 learned, 제목에서 `[포토]` 제거, 학습 후 `??` → `죄송합니다, 제가 잘못 이해했습니다…` (**A2 0회**) |
+| 18스텝 어댑터 | `max|B| 0.0036` · 적용 로짓 변화 `max|delta| 0.023` (한계 1.2) |
+| 40걸음 = **240스텝** | `max|B| 0.034` (`adapter_needs_reset=false`) · `안녕` → `안녕하세요! 어떻게 도와드릴까요?` · `오늘 기분 어때?` → `오늘은 좋은 하루 보내세요!` |
+| 같은 240스텝을 **v1.0.5 설정**(lr 0.01)으로 | `max|B| 2.40` (70배) — 출력이 `마이 에이전트 300` 으로 무너짐 |
+| 폭주 어댑터(`B=3.0`) 로드 | `max|B| 0.000`, `steps 0` — 자동 초기화 확인 |
 
 ### 샘플러 튜닝 · 새 대화 · 지식 질문 라우팅 · 1.5B 뇌 (v1.0.4)
 
@@ -520,10 +561,11 @@ rma_string_free(r);
 
 | 항목 | 결과 |
 |------|------|
-| `cargo test` | **112개 통과** (101 lib + 5 e2e + 6 스트리밍/병렬) — 포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성 + 새 샘플러 기본값·반복 패널티 창 + 지식 질문 라우팅·대화 초기화 + 뇌 프리셋(1.5B/0.5B) + 조각(mmap) 로드 로짓 동일성 + 프로필 이름/규칙 학습·LoRA 어댑터 + **스스로 성장: 인텐트 분기·주제 선정(pending→chain→seed)·LoRA 스텝 증가/중복 미증가·빈 글 거부** |
-| `./gradlew testDebugUnitTest` | **60개 통과** (의도 라우팅·검색어 파싱·지식 질문 라우팅·**스스로 성장 문구 라우팅**, 성장 포맷·어댑터 표시·**실시간 학습 로그**, **주기·백오프·알림 문구**, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
-| `./gradlew assembleDebug` | 성공 (versionCode 6 / 1.0.5) |
-| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,835,317바이트**(versionCode 6 / 1.0.5, dex 에 `SelfGrowService`·`SelfGrowPolicy`·`createGrowToggle` 포함 확인), `apksigner verify --verbose` **v2 서명 통과**, `lib/arm64-v8a/librma_agent.so`(1,123,456바이트) 포함 |
+| `cargo test` | **120개 통과** (109 lib + 5 e2e + 6 스트리밍/병렬) — 포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성 + 새 샘플러 기본값·반복 패널티 창 + 지식 질문 라우팅·대화 초기화 + 뇌 프리셋(1.5B/0.5B) + 조각(mmap) 로드 로짓 동일성 + 프로필 이름/규칙 학습·LoRA 어댑터 + **스스로 성장: 인텐트 분기·주제 선정(pending→chain→seed)·LoRA 스텝 증가/중복 미증가·빈 글 거부** |
+| `./gradlew testDebugUnitTest` | **62개 통과** (의도 라우팅·검색어 파싱·지식 질문 라우팅·**스스로 성장 문구 라우팅**, 성장 포맷·어댑터 표시·**실시간 학습 로그**, **주기·백오프·알림 문구**, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
+| `./gradlew assembleDebug` | 성공 (versionCode 6 / 1.0.5) — 1.0.6 은 release 로 검증 |
+| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,855,013바이트**(versionCode **7** / **1.0.6**), `apksigner verify --verbose` **v2 서명 통과**, `lib/arm64-v8a/librma_agent.so`(**1,143,152바이트**, `nativeResetAdapter` 심볼 포함) 포함 |
+| JNI 경계 (호스트 JVM, 1.0.6) | `nativeVersion=1.0.6` · `loadModel=0` · `chat("인지에 대해서 검색하고 기억해줘")→intent=learn_naver_failed(검색어 "인지" 로 라우팅됨) · **`nativeResetAdapter`→{"ok":true,"removed":false}** · `growth` 에 `adapter_max_b`/`adapter_needs_reset` (`docs/jni-smoke/`) |
 | JNI 경계 (호스트 JVM, 1.0.5) | `nativeVersion=1.0.5` · `open/loadModel` · `nativeSelfGrowTopic` · `nativeSelfGrowStep`(**LoRA 16스텝**, loss 8.352→8.169, `adapter.rmalora` 4,736B 저장) · `nativeGrowLog` · `nativeGrowth` · `chat("웹에서 검색해서 공부해")→intent=self_grow` 확인 |
 | 실제 모델 변환 (1.5B) | Qwen2.5-1.5B-Instruct 3,087MB bf16 → **872,627,916바이트** `.rma300` 14조각 (24.6초, 합계 SHA-256 `e61f90fb…216b2121`) |
 | 실제 모델 변환 (0.5B) | Qwen2.5-0.5B-Instruct 988MB bf16 → **281,927,107바이트** `.rma300` 5조각 |
