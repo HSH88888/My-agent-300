@@ -131,4 +131,154 @@ public final class GrowthFormatter {
         SimpleDateFormat f = new SimpleDateFormat("MM/dd HH:mm", Locale.KOREA);
         return f.format(new Date(unixSeconds * 1000L));
     }
+
+    // ------------------------------------------------------------ 실시간 학습 로그(1.0.5)
+
+    /** 주제를 고른 이유(러스트 grow_log.source) — 사람이 읽는 말로. */
+    public static String sourceLabel(String source) {
+        if (source == null) {
+            return "";
+        }
+        switch (source) {
+            case "pending":
+                return "미해결 질문";
+            case "chain":
+                return "꼬리물기";
+            case "seed":
+                return "기본 주제";
+            case "seed-cycle":
+                return "기본 주제(순환)";
+            case "manual":
+                return "직접 지정";
+            default:
+                return source;
+        }
+    }
+
+    /** 학습 상태 표시. */
+    public static String statusLabel(String status) {
+        if (status == null) {
+            return "";
+        }
+        switch (status) {
+            case "learned":
+                return "배움";
+            case "duplicate":
+                return "이미 앎";
+            case "error":
+                return "실패";
+            default:
+                return status;
+        }
+    }
+
+    public static String statusMark(String status) {
+        if ("learned".equals(status)) {
+            return "🌱";
+        }
+        if ("duplicate".equals(status)) {
+            return "↔";
+        }
+        return "⚠";
+    }
+
+    /**
+     * 성장 탭의 `실시간 학습 로그` — `grow.log` JSON 을 시간순(최신 위)으로 펼친다.
+     *
+     * <p>한 줄 예: {@code · 12/05 08:41  🌱 양자컴퓨터 · 새 기억 +1 · LoRA +16스텝 (loss 3.120→2.980)}
+     * 그 다음 줄에 근거(미해결 질문/꼬리물기/기본 주제)와 문서 제목을 보여 준다.
+     */
+    public static String selfGrowLog(Map<String, Object> g, int max) {
+        if (g == null || g.isEmpty()) {
+            return "아직 학습 로그가 없어요. [스스로 성장] 을 켜면 주기마다 쌓입니다.";
+        }
+        List<Map<String, Object>> items = JsonUtil.list(g, "items");
+        StringBuilder sb = new StringBuilder();
+        long total = JsonUtil.num(g, "count", 0);
+        long pending = JsonUtil.num(g, "pending", 0);
+        long steps = JsonUtil.num(g, "adapter_steps", 0);
+        sb.append("총 ").append(total).append("걸음 · LoRA ").append(steps).append("스텝");
+        if (pending > 0) {
+            sb.append(" · 대기 질문 ").append(pending).append("건");
+        }
+        sb.append('\n');
+        if (items.isEmpty()) {
+            sb.append("아직 학습 로그가 없어요. [스스로 성장] 을 켜면 주기마다 쌓입니다.");
+            return sb.toString();
+        }
+        int shown = 0;
+        for (Map<String, Object> e : items) {
+            if (shown >= max) {
+                break;
+            }
+            shown++;
+            String status = JsonUtil.str(e, "status", "");
+            String query = JsonUtil.str(e, "query", "");
+            long newMem = JsonUtil.num(e, "new_memories", 0);
+            long delta = JsonUtil.num(e, "adapter_step_delta", 0);
+            double lossBefore = JsonUtil.dbl(e, "loss_before", 0.0);
+            double lossAfter = JsonUtil.dbl(e, "loss_after", 0.0);
+            String note = JsonUtil.str(e, "note", "");
+            String title = JsonUtil.str(e, "title", "");
+            String source = JsonUtil.str(e, "source", "");
+
+            sb.append("· ").append(timeOf(JsonUtil.num(e, "ts", 0)))
+                    .append("  ").append(statusMark(status)).append(" ").append(query)
+                    .append(" — ").append(statusLabel(status));
+            if (newMem > 0) {
+                sb.append(" · 새 기억 +").append(newMem);
+            }
+            if (delta > 0) {
+                sb.append(" · LoRA +").append(delta).append("스텝");
+                if (lossBefore > 0 && lossAfter > 0) {
+                    sb.append(" (loss ")
+                            .append(String.format(Locale.KOREA, "%.3f", lossBefore))
+                            .append("→")
+                            .append(String.format(Locale.KOREA, "%.3f", lossAfter))
+                            .append(")");
+                }
+            }
+            sb.append('\n');
+            String src = sourceLabel(source);
+            if (!src.isEmpty() || !title.isEmpty()) {
+                sb.append("    ");
+                if (!src.isEmpty()) {
+                    sb.append("근거 ").append(src);
+                }
+                if (!title.isEmpty()) {
+                    if (!src.isEmpty()) {
+                        sb.append(" · ");
+                    }
+                    sb.append(title);
+                }
+                sb.append('\n');
+            }
+            if (!note.isEmpty() && !"learned".equals(status)) {
+                sb.append("    ").append(note).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 다음 학습 대기 주제 한 줄 — 성장 탭 하단 안내. */
+    public static String pendingTopics(Map<String, Object> g) {
+        List<Object> list = JsonUtil.listRaw(g, "pending_topics");
+        if (list == null || list.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("대기 중인 질문: ");
+        int n = 0;
+        for (Object o : list) {
+            if (n >= 3) {
+                sb.append(" …");
+                break;
+            }
+            if (n > 0) {
+                sb.append(", ");
+            }
+            sb.append(String.valueOf(o));
+            n++;
+        }
+        return sb.toString();
+    }
 }

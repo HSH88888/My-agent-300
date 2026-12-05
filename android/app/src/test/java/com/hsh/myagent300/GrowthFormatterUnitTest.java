@@ -1,6 +1,7 @@
 package com.hsh.myagent300;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -98,5 +99,74 @@ public class GrowthFormatterUnitTest {
     @Test
     public void emptyTimeline() {
         assertTrue(GrowthFormatter.timeline(new HashMap<>(), 5).contains("기록이 없어요"));
+    }
+
+    // ------------------------------------------- 실시간 학습 로그(1.0.5)
+
+    private Map<String, Object> growLogSample() {
+        Map<String, Object> g = new HashMap<>();
+        g.put("count", 2.0);
+        g.put("pending", 1.0);
+        g.put("adapter_steps", 96.0);
+        java.util.List<Object> items = new java.util.ArrayList<>();
+        Map<String, Object> e = new HashMap<>();
+        e.put("ts", 1764890000.0);
+        e.put("query", "양자컴퓨터");
+        e.put("title", "양자컴퓨터 - 위키백과");
+        e.put("status", "learned");
+        e.put("source", "chain");
+        e.put("new_memories", 1.0);
+        e.put("adapter_step_delta", 16.0);
+        e.put("loss_before", 3.12);
+        e.put("loss_after", 2.98);
+        Map<String, Object> e2 = new HashMap<>();
+        e2.put("ts", 1764889000.0);
+        e2.put("query", "광합성");
+        e2.put("status", "duplicate");
+        e2.put("source", "seed");
+        e2.put("new_memories", 0.0);
+        e2.put("adapter_step_delta", 0.0);
+        e2.put("note", "이미 아는 주제");
+        items.add(e);
+        items.add(e2);
+        g.put("items", items);
+        java.util.List<Object> pending = new java.util.ArrayList<>();
+        pending.add("금리와 채권 관계");
+        g.put("pending_topics", pending);
+        return g;
+    }
+
+    @Test
+    public void selfGrowLogShowsStepsLossAndSource() {
+        String t = GrowthFormatter.selfGrowLog(growLogSample(), 10);
+        assertTrue(t, t.contains("총 2걸음"));
+        assertTrue(t, t.contains("LoRA 96스텝"));
+        assertTrue(t, t.contains("🌱 양자컴퓨터"));
+        assertTrue(t, t.contains("새 기억 +1"));
+        assertTrue(t, t.contains("LoRA +16스텝"));
+        assertTrue(t, t.contains("loss 3.120→2.980"));
+        assertTrue(t, t.contains("근거 꼬리물기"));
+        assertTrue(t, t.contains("양자컴퓨터 - 위키백과"));
+        // 중복 주제도 남긴다
+        assertTrue(t, t.contains("이미 앎"));
+    }
+
+    @Test
+    public void selfGrowLogLimitsAndPending() {
+        String one = GrowthFormatter.selfGrowLog(growLogSample(), 1);
+        assertTrue(one, one.contains("양자컴퓨터"));
+        assertFalse(one, one.contains("광합성"));
+        assertEquals("대기 중인 질문: 금리와 채권 관계", GrowthFormatter.pendingTopics(growLogSample()));
+        assertTrue(GrowthFormatter.selfGrowLog(new HashMap<>(), 5).contains("학습 로그가 없어요"));
+    }
+
+    @Test
+    public void labelsAreHumanReadable() {
+        assertEquals("미해결 질문", GrowthFormatter.sourceLabel("pending"));
+        assertEquals("꼬리물기", GrowthFormatter.sourceLabel("chain"));
+        assertEquals("기본 주제", GrowthFormatter.sourceLabel("seed"));
+        assertEquals("배움", GrowthFormatter.statusLabel("learned"));
+        assertEquals("이미 앎", GrowthFormatter.statusLabel("duplicate"));
+        assertEquals("실패", GrowthFormatter.statusLabel("error"));
     }
 }

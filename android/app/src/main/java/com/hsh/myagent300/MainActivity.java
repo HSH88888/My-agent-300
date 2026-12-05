@@ -2,14 +2,21 @@ package com.hsh.myagent300;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.speech.RecognizerIntent;
 import android.text.InputType;
 import android.text.method.ScrollingMovementMethod;
@@ -47,6 +54,7 @@ public class MainActivity extends Activity {
 
     private static final int REQ_PICK_MODEL = 1001;
     private static final int REQ_SPEECH = 1002;
+    private static final int REQ_NOTIFICATIONS = 1003;
     private static final int C_BG = Color.parseColor("#101418");
     private static final int C_CARD = Color.parseColor("#1B2229");
     private static final int C_ME = Color.parseColor("#2D4A6B");
@@ -64,6 +72,15 @@ public class MainActivity extends Activity {
     private EditText input;
     private TextView growthDash;
     private TextView growthTimeline;
+    /** 성장 탭의 "실시간 학습 로그" (grow_log.jsonl). */
+    private TextView growLogText;
+    /** 화면 위 [스스로 성장] 토글(대화 탭·성장 탭). */
+    private final List<Button> growToggles = new ArrayList<>();
+    /** 설정의 주기 선택 버튼 3/5/15/30분. */
+    private final List<Button> periodButtons = new ArrayList<>();
+    /** 서비스가 보내는 상태 방송을 받아 화면을 새로 고친다. */
+    private BroadcastReceiver growReceiver;
+    private boolean growReceiverOn;
     private TextView memoryText;
     private TextView modelStatus;
     private TextView engineInfo;
@@ -95,6 +112,45 @@ public class MainActivity extends Activity {
         loadChatHistory();
         refreshStatusAsync();
         refreshGrowthAsync();
+        refreshGrowLogAsync();
+        updateGrowToggle();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!growReceiverOn) {
+            growReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    updateGrowToggle();
+                    refreshStatusAsync();
+                    refreshGrowthAsync();
+                    refreshGrowLogAsync();
+                }
+            };
+            IntentFilter f = new IntentFilter(SelfGrowService.ACTION_STATE);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(growReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(growReceiver, f);
+            }
+            growReceiverOn = true;
+        }
+        updateGrowToggle();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (growReceiverOn && growReceiver != null) {
+            try {
+                unregisterReceiver(growReceiver);
+            } catch (Throwable ignored) {
+                // 이미 해제됨
+            }
+            growReceiverOn = false;
+        }
     }
 
     @Override
@@ -176,6 +232,7 @@ public class MainActivity extends Activity {
         }
         if (idx == 1) {
             refreshGrowthAsync();
+            refreshGrowLogAsync();
         } else if (idx == 2) {
             refreshMemoryAsync();
         }
@@ -205,6 +262,12 @@ public class MainActivity extends Activity {
         newChat.setTextSize(12);
         newChat.setContentDescription("대화 목록을 비우고 새 대화 시작(영구 기억은 유지)");
         newChat.setOnClickListener(x -> resetConversation());
+
+        // [스스로 성장] — 24시간 백그라운드 학습(포그라운드 서비스)을 켜고 끈다.
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        glp.setMargins(0, 0, dp(6), 0);
+        top.addView(createGrowToggle(), glp);
         top.addView(newChat);
         v.addView(top, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -271,6 +334,10 @@ public class MainActivity extends Activity {
         head.setTypeface(Typeface.DEFAULT_BOLD);
         v.addView(head);
 
+        // 성장 탭에서도 바로 켜고 끌 수 있게 같은 토글을 둔다.
+        v.addView(createGrowToggle(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         growthDash = card();
         growthDash.setText("불러오는 중…");
         v.addView(growthDash);
@@ -291,6 +358,23 @@ public class MainActivity extends Activity {
         growthTimeline = card();
         growthTimeline.setText("—");
         v.addView(growthTimeline);
+
+        TextView lh = new TextView(this);
+        lh.setText("실시간 학습 로그");
+        lh.setTextColor(C_ACCENT);
+        lh.setTextSize(13);
+        lh.setPadding(0, dp(12), 0, dp(4));
+        v.addView(lh);
+
+        growLogText = card();
+        growLogText.setText("불러오는 중…");
+        v.addView(growLogText);
+
+        Button reloadLog = new Button(this);
+        reloadLog.setText("학습 로그 새로고침");
+        reloadLog.setAllCaps(false);
+        reloadLog.setOnClickListener(x -> refreshGrowLogAsync());
+        v.addView(reloadLog);
 
         TextView note = new TextView(this);
         note.setText("기억은 모두 이 기기 안(knowledge.jsonl)에만 저장됩니다. "
@@ -486,6 +570,62 @@ public class MainActivity extends Activity {
         reload.setOnClickListener(x -> loadActiveModel());
         v.addView(reload);
 
+        // ---------------------------------------------------------- 스스로 성장
+        TextView gh = new TextView(this);
+        gh.setText("스스로 성장 (24시간)");
+        gh.setTextColor(C_ACCENT);
+        gh.setTextSize(13);
+        gh.setPadding(0, dp(14), 0, dp(2));
+        v.addView(gh);
+
+        TextView growNote = card();
+        growNote.setTextSize(11);
+        growNote.setText("켜면 화면을 꺼도 포그라운드 서비스가 주기마다 네이버에서 주제를 찾아\n"
+                + "· 기억(knowledge.jsonl)에 저장하고\n"
+                + "· LoRA 어댑터를 그 글에 1~2스텝 학습합니다.\n"
+                + "주제는 ①최근에 답 못 한 질문 → ②기억에서 이어진 꼬리물기 → ③기본 주제 순으로 고릅니다.\n"
+                + "429·차단·오류가 나면 자동으로 간격을 늘렸다가(최대 1시간) 성공하면 돌아갑니다.");
+        v.addView(growNote);
+
+        // 주기 선택 — 3 / 5 / 15 / 30분 (기본 5분)
+        TextView ph = new TextView(this);
+        ph.setText("학습 주기 · " + SelfGrowPolicy.periodListLabel());
+        ph.setTextColor(Color.WHITE);
+        ph.setTextSize(12);
+        ph.setPadding(dp(4), dp(6), dp(4), dp(2));
+        v.addView(ph);
+
+        LinearLayout periodRow = new LinearLayout(this);
+        periodRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int p : SelfGrowPolicy.PERIODS_MIN) {
+            Button b = new Button(this);
+            b.setText(SelfGrowPolicy.periodLabel(p));
+            b.setAllCaps(false);
+            b.setTextSize(12);
+            final int minutes = p;
+            b.setOnClickListener(x -> {
+                Prefs.setSelfGrowPeriod(this, minutes);
+                updatePeriodButtons();
+                Toast.makeText(this, "학습 주기를 " + SelfGrowPolicy.periodLabel(minutes)
+                        + "로 바꿨어요", Toast.LENGTH_SHORT).show();
+                // 켜져 있으면 서비스를 다시 띄워 새 주기로 재예약한다.
+                if (SelfGrowService.isOn(this)) {
+                    SelfGrowService.start(this);
+                }
+            });
+            periodButtons.add(b);
+            periodRow.addView(b, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        v.addView(periodRow);
+        updatePeriodButtons();
+
+        Button batt = new Button(this);
+        batt.setText("🔋 배터리 최적화 해제 (24시간 유지)");
+        batt.setAllCaps(false);
+        batt.setOnClickListener(x -> requestIgnoreBatteryOptimizations());
+        v.addView(batt);
+
         TextView bh = new TextView(this);
         bh.setText("외부 앱 연동");
         bh.setTextColor(C_ACCENT);
@@ -562,6 +702,17 @@ public class MainActivity extends Activity {
                     reply = OfflineAgent.reply(text, engine.growth());
                 } else if (route.isLearn()) {
                     reply = learnViaNaver(route.query, text);
+                } else if (route.kind == IntentRouter.Kind.SELF_GROW) {
+                    // "웹에서 검색해서 공부해" — 엔진이 안내문을 주고, 앱은 [스스로 성장] 을 켠다.
+                    reply = replyText(engine.chat(text));
+                    ui.post(() -> {
+                        ensureNotificationPermission();
+                        if (!SelfGrowService.isOn(this)) {
+                            SelfGrowService.start(this);
+                        }
+                        updateGrowToggle();
+                        refreshGrowLogAsync();
+                    });
                 } else if (route.kind == IntentRouter.Kind.STOCK) {
                     reply = stockReply(IntentRouter.stockJsonFromText(text));
                 } else {
@@ -900,8 +1051,13 @@ public class MainActivity extends Activity {
             String modelLine = model.isEmpty() ? "모델 없음(기억 모드)"
                     : "모델 " + new File(model).getName() + " · " + ModelStore.humanSize(new File(model).length());
             String meta = lastTurnMeta;
-            String s = (meta.isEmpty() ? "" : meta + " · ")
+            String line = (meta.isEmpty() ? "" : meta + " · ")
                     + modelLine + " · 기억 " + mem + "건 · 엔진 " + AgentEngine.version();
+            String growState = Prefs.selfGrowStatus(this);
+            if (Prefs.selfGrowEnabled(this) && !growState.isEmpty()) {
+                line = line + "\n" + growState;
+            }
+            final String s = line;
             ui.post(() -> {
                 status.setText(s);
                 updateModelCard();
@@ -923,6 +1079,128 @@ public class MainActivity extends Activity {
                 growthTimeline.setText(tl);
             });
         });
+    }
+
+    // ------------------------------------------------------------ 스스로 성장
+
+    /** 성장 탭의 실시간 학습 로그(grow_log.jsonl)를 읽어 보여 준다. */
+    private void refreshGrowLogAsync() {
+        io.execute(() -> {
+            String js = engine.growLog(25);
+            final String text;
+            if (js == null) {
+                text = "엔진이 열려 있지 않아 학습 로그를 읽을 수 없어요.";
+            } else {
+                Map<String, Object> m = JsonUtil.parseObject(js);
+                StringBuilder sb = new StringBuilder(GrowthFormatter.selfGrowLog(m, 25));
+                String pending = GrowthFormatter.pendingTopics(m);
+                if (!pending.isEmpty()) {
+                    sb.append('\n').append(pending);
+                }
+                String state = Prefs.selfGrowStatus(this);
+                if (Prefs.selfGrowEnabled(this) && !state.isEmpty()) {
+                    sb.append('\n').append(state);
+                }
+                text = sb.toString();
+            }
+            ui.post(() -> {
+                if (growLogText != null) {
+                    growLogText.setText(text);
+                }
+            });
+        });
+    }
+
+    /** [스스로 성장] 켜기/끄기. */
+    private void toggleSelfGrow() {
+        if (SelfGrowService.isOn(this)) {
+            SelfGrowService.stop(this);
+            Prefs.setSelfGrowStatus(this, "스스로 성장을 껐어요");
+            Toast.makeText(this, "스스로 성장을 껐어요", Toast.LENGTH_SHORT).show();
+        } else {
+            ensureNotificationPermission();
+            SelfGrowService.start(this);
+            Toast.makeText(this, "스스로 성장을 켰어요 · " + SelfGrowPolicy.periodLabel(Prefs.selfGrowPeriod(this))
+                    + "마다 학습", Toast.LENGTH_SHORT).show();
+        }
+        updateGrowToggle();
+        refreshStatusAsync();
+        refreshGrowLogAsync();
+    }
+
+    private void updateGrowToggle() {
+        boolean on = SelfGrowService.isOn(this);
+        for (Button b : growToggles) {
+            b.setText(on ? "[스스로 성장 ON]" : "[스스로 성장 OFF]");
+            b.setTextColor(on ? C_ACCENT : C_DIM);
+        }
+    }
+
+    /** [스스로 성장] 토글 버튼 하나를 만든다(대화 탭·성장 탭 공용). */
+    private Button createGrowToggle() {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setTextSize(12);
+        b.setContentDescription("스스로 성장(주기마다 네이버 검색 학습) 켜기/끄기");
+        b.setOnClickListener(x -> toggleSelfGrow());
+        growToggles.add(b);
+        boolean on = SelfGrowService.isOn(this);
+        b.setText(on ? "[스스로 성장 ON]" : "[스스로 성장 OFF]");
+        b.setTextColor(on ? C_ACCENT : C_DIM);
+        return b;
+    }
+
+    private void updatePeriodButtons() {
+        int cur = Prefs.selfGrowPeriod(this);
+        for (Button b : periodButtons) {
+            boolean on = String.valueOf(cur).equals(
+                    b.getText().toString().replace("분", "").trim());
+            b.setTextColor(on ? C_ACCENT : C_DIM);
+            b.setTypeface(on ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        }
+    }
+
+    /** Android 13+ 알림 권한 — 포그라운드 알림이 보이도록 켜져 있을 때 요청한다. */
+    private void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                    REQ_NOTIFICATIONS);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIFICATIONS) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            status.setText(granted
+                    ? "알림 권한 허용 · 스스로 성장 상태가 알림바에 보입니다"
+                    : "알림 권한이 없어도 학습은 계속되지만, 상태는 앱 안에서만 보입니다");
+        }
+    }
+
+    /** 배터리 최적화 예외 요청 — 화면이 꺼져도 포그라운드 서비스가 살아 있게 한다. */
+    private void requestIgnoreBatteryOptimizations() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+            Toast.makeText(this, "이미 배터리 최적화가 해제되어 있어요", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Throwable t2) {
+                Toast.makeText(this, "배터리 설정을 열 수 없어요 — 설정 › 배터리에서 직접 해제해 주세요",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private void refreshMemoryAsync() {

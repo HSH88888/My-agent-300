@@ -22,7 +22,7 @@
 
 use crate::adapter::{Adapter, LearnConfig, ADAPTER_FILE, DEFAULT_RANK};
 use crate::json::Json;
-use crate::memory::{Entry, MemoryStore};
+use crate::memory::{Entry, GrowLogEntry, MemoryStore};
 use crate::model::{chatml_prompt, Model, Session};
 use crate::naver_learn::{self, learned_reply};
 use crate::profile::{self, AgentProfile, ProfileEvent};
@@ -31,6 +31,47 @@ use crate::stock_support::{self, StockContext};
 use crate::tokenizer::Utf8Stream;
 use crate::{now_unix, rng::Rng, Result};
 use std::path::Path;
+
+/// 스스로 성장이 쓸 기본 씨앗 주제 — IT·AI·영어단어·경제·과학·상식.
+/// 꼬리물기 후보가 없을 때 앞에서부터 아직 검색하지 않은 것을 고른다.
+pub const SELF_GROW_SEEDS: &[&str] = &[
+    "인공지능 역사",
+    "머신러닝 뜻",
+    "파이썬 기초 문법",
+    "자바스크립트 비동기 처리",
+    "리눅스 기본 명령어",
+    "클라우드 컴퓨팅 뜻",
+    "REST API 설계",
+    "데이터베이스 인덱스",
+    "깃 브랜치 전략",
+    "도커 컨테이너 뜻",
+    "영어단어 serendipity 뜻",
+    "영어단어 ubiquitous 뜻",
+    "영어단어 alleviate 뜻",
+    "영어 회화 유용한 표현",
+    "금리와 채권 관계",
+    "인플레이션 원인",
+    "환율 결정 요인",
+    "주식 PER 뜻",
+    "비트코인 반감기",
+    "가계부 작성법",
+    "광합성 원리",
+    "블랙홀 뜻",
+    "양자컴퓨터 원리",
+    "면역력 높이는 방법",
+    "수면 단계",
+    "조선 세종대왕 업적",
+    "르네상스 뜻",
+    "사막이 생기는 이유",
+    "응급처치 기본 상식",
+    "혈액형 성격설 근거",
+    "기후변화 원인",
+    "전기차 배터리 종류",
+    "대출 금리 계산법",
+    "한국 공무원 시험 제도",
+    "챗봇 프롬프트 작성법",
+    "스마트폰 배터리 관리",
+];
 
 pub const DEFAULT_SYSTEM: &str = "너는 사용자 전용 온디바이스 비서 '마이 에이전트 300'이다. \
 짧고 정확한 한국어로 답한다. [기억]의 내용은 사용자가 학습시킨 지식이니 관련 있으면 근거로 쓰고, \
@@ -160,6 +201,187 @@ impl Agent {
             Json::Bool(self.adapter_path.is_file() || steps > 0),
         );
         o.set("profile_summary", Json::Str(self.profile.one_line()));
+        // 스스로 성장(24시간 학습) 현황
+        o.set("grow_log_count", Json::Num(self.store.grow_log_count() as f64));
+        o.set("grow_learned_count", Json::Num(self.store.count_grow_learned() as f64));
+        o.set("pending_topics", Json::Num(self.store.pending_count() as f64));
+        if let Some(last) = self.store.grow_log().last() {
+            o.set("last_grow_topic", Json::Str(last.query.clone()));
+            o.set("last_grow_status", Json::Str(last.status.clone()));
+            o.set("last_grow_ts", Json::Num(last.ts as f64));
+        }
+        o
+    }
+
+    // ------------------------------------------------------------- 스스로 성장
+
+    /// 다음에 스스로 공부할 주제를 고른다.
+    ///
+    /// 1. 최근에 답하지 못한 요청(대기 주제) → 2. 기억에서 아직 검색하지 않은 연관 낱말(꼬리물기)
+    /// → 3. 기본 씨앗 주제(아직 안 한 것부터, 다 했으면 순환).
+    pub fn next_self_grow_topic(&self) -> (String, String) {
+        if let Some(q) = self.store.pending_topics().into_iter().next() {
+            return (q, "pending".into());
+        }
+        if let Some(k) = self.store.unseen_keywords(1).into_iter().next() {
+            return (k, "chain".into());
+        }
+        for s in SELF_GROW_SEEDS {
+            if !self.store.has_searched(s) {
+                return ((*s).to_string(), "seed".into());
+            }
+        }
+        let i = self.store.grow_log_count() % SELF_GROW_SEEDS.len();
+        (SELF_GROW_SEEDS[i].to_string(), "seed-cycle".into())
+    }
+
+    /// 스스로 성장 한 걸음 — 네이버 HTML 을 기억에 저장하고 LoRA 어댑터를 1~2스텝 학습한다.
+    ///
+    /// 반환 JSON: `{ok, query, title, status, new_memories, memories, adapter_steps,
+    /// adapter_step_delta, loss_before, loss_after, source, note}`
+    pub fn self_grow_step(
+        &mut self,
+        query: &str,
+        url: &str,
+        html: &str,
+        source: &str,
+    ) -> Result<Json> {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return Err(crate::Error::Unsupported(
+                "self_grow_step: 학습 주제가 비었습니다".into(),
+            ));
+        }
+        let (steps_before, loss_before) = match &self.adapter {
+            Some(a) => (a.steps, a.last_loss),
+            None => (0, 0.0),
+        };
+        let entry = match naver_learn::build_entry(&q, url, html, 6) {
+            Ok(e) => e,
+            Err(e) => {
+                // 실패도 성장 로그에 남긴다(알림·타임라인에서 원인을 본다).
+                let _ = self.store.add_grow_log(GrowLogEntry {
+                    ts: now_unix(),
+                    query: q.clone(),
+                    url: url.to_string(),
+                    source: source.to_string(),
+                    status: "error".into(),
+                    note: e.to_string(),
+                    adapter_steps_before: steps_before,
+                    adapter_steps_after: steps_before,
+                    loss_before,
+                    loss_after: loss_before,
+                    ..Default::default()
+                });
+                return Err(e);
+            }
+        };
+
+        let mut status = "learned".to_string();
+        let mut new_memories = 0usize;
+        let mut mem_id = String::new();
+        if self.store.has_naver_entry(&q, &entry.title) {
+            // 같은 주제·같은 문서는 다시 저장하지 않는다(중복·빈 글 제외).
+            status = "duplicate".into();
+        } else {
+            let saved = self.store.add(entry.clone())?;
+            new_memories = 1;
+            mem_id = saved.id.clone();
+        }
+        self.store.clear_pending(&q);
+
+        // 같은 걸음에서 LoRA 어댑터도 온라인 학습(모델이 있을 때만).
+        let mut steps_after = steps_before;
+        let mut loss_after = loss_before;
+        let note;
+        if status == "learned" {
+            if let Some((line, steps, loss)) = self.train_web_text(&q, &entry) {
+                note = line;
+                steps_after = steps;
+                loss_after = loss;
+            } else {
+                note = "모델 없음(기억만 저장)".into();
+            }
+        } else {
+            note = "이미 아는 주제".into();
+        }
+
+        let logged = self.store.add_grow_log(GrowLogEntry {
+            ts: now_unix(),
+            query: q.clone(),
+            title: entry.title.clone(),
+            url: url.to_string(),
+            source: source.to_string(),
+            status: status.clone(),
+            note: note.clone(),
+            new_memories,
+            facts: entry.facts.len(),
+            adapter_steps_before: steps_before,
+            adapter_steps_after: steps_after,
+            loss_before,
+            loss_after,
+        })?;
+
+        let mut o = logged.to_json();
+        o.set("ok", Json::Bool(true));
+        o.set("memories", Json::Num(self.store.len() as f64));
+        o.set("adapter_steps", Json::Num(steps_after as f64));
+        o.set("adapter_last_loss", Json::Num(loss_after as f64));
+        if !mem_id.is_empty() {
+            o.set("id", Json::Str(mem_id));
+        }
+        Ok(o)
+    }
+
+    /// 웹에서 배운 글을 어댑터 가중치로 1~2스텝 굳힌다(본체는 고정).
+    fn train_web_text(&mut self, query: &str, entry: &Entry) -> Option<(String, u64, f32)> {
+        let model = self.model.as_ref()?;
+        let cfg = LearnConfig {
+            epochs: 2,
+            max_target_tokens: 8,
+            ..LearnConfig::default()
+        };
+        let prompt = format!("{query}이란 무엇인가?");
+        let target = if !entry.summary.is_empty() {
+            entry.summary.clone()
+        } else {
+            entry.facts.join(" ")
+        };
+        if target.trim().is_empty() {
+            return None;
+        }
+        let path = self.adapter_path.clone();
+        let ad = self.adapter.as_mut()?;
+        match ad.learn_pair(model, &prompt, &target, &cfg) {
+            Ok(rep) => {
+                let saved = ad.save(&path).is_ok();
+                let loss = ad.last_loss;
+                Some((
+                    format!(
+                        "LoRA {}스텝 · loss {:.3} → {:.3}{}",
+                        rep.steps,
+                        rep.loss_first,
+                        rep.loss_last,
+                        if saved { " · 저장" } else { "" }
+                    ),
+                    ad.steps,
+                    loss,
+                ))
+            }
+            Err(e) => Some((format!("어댑터 학습 건너뜀 ({e})"), ad.steps, ad.last_loss)),
+        }
+    }
+
+    /// 성장 로그(실시간 학습 로그) JSON — 최신부터 limit 개.
+    pub fn grow_log_json(&self, limit: usize) -> Json {
+        let mut o = self.store.grow_log_json(limit);
+        let (steps, loss) = match &self.adapter {
+            Some(a) => (a.steps, a.last_loss),
+            None => (0, 0.0),
+        };
+        o.set("adapter_steps", Json::Num(steps as f64));
+        o.set("adapter_last_loss", Json::Num(loss as f64));
+        o.set("memories", Json::Num(self.store.len() as f64));
         o
     }
 
@@ -183,6 +405,19 @@ impl Agent {
         let intent = detect_intent(user);
         match intent {
             Intent::NaverLearn { query } => self.learn_or_answer(&query, true),
+            // "스스로 공부해 봐" — 주제가 있으면 그 주제를, 없으면 스스로 성장 안내를 돌려준다.
+            Intent::SelfGrow { query } => {
+                if !query.trim().is_empty() {
+                    self.learn_or_answer(&query, true)
+                } else {
+                    Ok(ChatReply {
+                        text: self.self_grow_guide(),
+                        used_model: false,
+                        memories_used: self.store.len(),
+                        intent: "self_grow".into(),
+                    })
+                }
+            }
             // 단어 뜻·사실 질문: 로컬 기억에 답이 있으면 그것으로, 없으면 네이버 학습으로.
             Intent::Knowledge { query } => self.learn_or_answer(&query, false),
             Intent::ResetHistory => {
@@ -243,16 +478,23 @@ impl Agent {
                 memories_used: 1,
                 intent: "learn_naver".into(),
             }),
-            Err(e) => Ok(ChatReply {
-                text: format!(
-                    "「{query}」를 네이버에서 가져오지 못했어요 ({e}).\n\
-                     PC에서는 curl 같은 TLS 도구가 필요하고, 안드로이드 앱에서는 \
-                     HttpURLConnection으로 받아 저장합니다. 검색 결과 HTML을 주시면 바로 학습할게요."
-                ),
-                used_model: false,
-                memories_used: 0,
-                intent: "learn_naver_failed".into(),
-            }),
+            Err(e) => {
+                // 답하지 못한 주제는 다음 스스로 성장 대상으로 남긴다(주기 학습에서 다시 시도).
+                if !query.trim().is_empty() {
+                    self.store.mark_pending(query);
+                }
+                Ok(ChatReply {
+                    text: format!(
+                        "「{query}」를 네이버에서 가져오지 못했어요 ({e}).\n\
+                         PC에서는 curl 같은 TLS 도구가 필요하고, 안드로이드 앱에서는 \
+                         HttpURLConnection으로 받아 저장합니다. 검색 결과 HTML을 주시면 바로 학습할게요.\n\
+                         이 질문은 다음 스스로 성장 주제로 남겨 둘게요."
+                    ),
+                    used_model: false,
+                    memories_used: 0,
+                    intent: "learn_naver_failed".into(),
+                })
+            }
         }
     }
 
@@ -621,6 +863,29 @@ impl Agent {
         s
     }
 
+    /// "웹에서 검색해서 공부해" 같은 요청에 대한 안내 — 앱의 [스스로 성장] 이 실제로 돈다.
+    pub fn self_grow_guide(&self) -> String {
+        let (topic, source) = self.next_self_grow_topic();
+        let src = match source.as_str() {
+            "pending" => "최근에 답하지 못한 질문",
+            "chain" => "기억에서 이어진 연관 낱말",
+            "seed-cycle" => "기본 주제(한 바퀴 돌아 다시)",
+            _ => "기본 주제",
+        };
+        format!(
+            "좋아요, 스스로 공부 모드로 할게요.\n\
+             · 화면 위 [스스로 성장] 을 켜면 5분마다 네이버에서 주제를 찾아 기억하고 LoRA 어댑터를 학습합니다.\n\
+             · 지금 기억 {}건 · 어댑터 {}스텝 · 대기 중인 질문 {}건\n\
+             · 다음 주제: 「{}」 (근거: {})\n\
+             바로 한 주제를 맡기려면 \"네이버에서 양자컴퓨터 검색해서 공부해\" 처럼 주제를 함께 말해 주세요.",
+            self.store.len(),
+            self.adapter.as_ref().map(|a| a.steps).unwrap_or(0),
+            self.store.pending_count(),
+            topic,
+            src
+        )
+    }
+
     pub fn growth_text(&self) -> String {
         let g = self.growth();
         let n = |k: &str| g.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
@@ -670,6 +935,11 @@ impl Agent {
                     crate::json::quote(&id)
                 ),
                 Intent::ResetHistory => "{\"tool\":\"reset_history\"}".to_string(),
+                // 스스로 성장 안내·주제 학습은 chat 이 처리한다.
+                Intent::SelfGrow { .. } => format!(
+                    "{{\"tool\":\"chat\",\"message\":{}}}",
+                    crate::json::quote(&text)
+                ),
                 // 지식 질문은 chat 이 기억 → 네이버 학습 순서로 처리한다.
                 Intent::Knowledge { .. } | Intent::Chat => format!(
                     "{{\"tool\":\"chat\",\"message\":{}}}",
@@ -687,6 +957,40 @@ impl Agent {
         let result: Result<Json> = match tool.as_str() {
             "status" => Ok(self.status()),
             "growth" => Ok(self.growth()),
+            "grow.log" => {
+                let limit = req.f64_at("limit").unwrap_or(20.0) as usize;
+                Ok(self.grow_log_json(limit))
+            }
+            "self_grow.topic" => {
+                let (topic, source) = self.next_self_grow_topic();
+                let mut o = Json::obj();
+                o.set("ok", Json::Bool(true));
+                o.set("topic", Json::Str(topic));
+                o.set("source", Json::Str(source));
+                o.set("memories", Json::Num(self.store.len() as f64));
+                o.set("pending", Json::Num(self.store.pending_count() as f64));
+                o.set(
+                    "adapter_steps",
+                    Json::Num(self.adapter.as_ref().map(|a| a.steps).unwrap_or(0) as f64),
+                );
+                Ok(o)
+            }
+            "self_grow.step" => {
+                let q = req.str_at("query").unwrap_or_default();
+                let url = req.str_at("url").unwrap_or_default();
+                let html = req.str_at("html").unwrap_or_default();
+                let source = req.str_at("source").unwrap_or_else(|| "manual".into());
+                self.self_grow_step(&q, &url, &html, &source)
+            }
+            "self_grow.pending" => {
+                let q = req.str_at("query").unwrap_or_default();
+                let added = self.store.mark_pending(&q);
+                let mut o = Json::obj();
+                o.set("ok", Json::Bool(true));
+                o.set("added", Json::Bool(added));
+                o.set("pending", Json::Num(self.store.pending_count() as f64));
+                Ok(o)
+            }
             "reset_history" | "history.reset" => {
                 let cleared = self.reset_history();
                 let mut o = Json::obj();
@@ -959,6 +1263,8 @@ pub fn generate(model: &Model, prompt: &str, p: &GenParams, max_seq: usize) -> R
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
     NaverLearn { query: String },
+    /// "웹에서 검색해서 공부해" · "스스로 공부해 봐" — 주제가 있으면 학습, 없으면 안내(스스로 성장).
+    SelfGrow { query: String },
     /// 단어 뜻·사실·인물 같은 지식 질문 — 기억에 없으면 네이버 학습으로 넘긴다.
     Knowledge { query: String },
     ResetHistory,
@@ -977,7 +1283,20 @@ pub fn detect_intent(text: &str) -> Intent {
     {
         return Intent::ResetHistory;
     }
-    let has_naver = low.contains("네이버") || low.contains("naver") || low.contains("인터넷");
+    // 스스로 공부 요청은 성장 현황(Intent::Growth)보다 먼저 본다.
+    // ("얼마나 성장했어" 는 공부·검색이 없어 그대로 Growth 로 간다)
+    if is_self_grow_command(&low) {
+        let q = extract_query(t);
+        if q.trim().is_empty() {
+            return Intent::SelfGrow { query: String::new() };
+        }
+        return Intent::NaverLearn { query: q };
+    }
+    let has_naver = low.contains("네이버")
+        || low.contains("naver")
+        || low.contains("인터넷")
+        || low.contains("웹에서")
+        || low.contains("웹 검색");
     let has_search = ["검색", "찾아", "알아봐", "알아봐줘", "조사", "서치"]
         .iter()
         .any(|k| low.contains(k));
@@ -985,9 +1304,11 @@ pub fn detect_intent(text: &str) -> Intent {
         && (has_search || low.contains("기억해") || low.contains("학습"))
         && !low.contains("기억 목록")
     {
-        return Intent::NaverLearn {
-            query: extract_query(t),
-        };
+        let q = extract_query(t);
+        if q.trim().is_empty() {
+            return Intent::SelfGrow { query: String::new() };
+        }
+        return Intent::NaverLearn { query: q };
     }
     if low.contains("기억")
         && (low.contains("목록") || low.contains("보여") || low.contains("뭐뭐") || low.contains("리스트"))
@@ -1013,6 +1334,41 @@ pub fn detect_intent(text: &str) -> Intent {
         return Intent::Knowledge { query };
     }
     Intent::Chat
+}
+
+/// 스스로 공부하라는 요청인가 — "웹에서 검색해서 공부해" · "스스로 공부해 봐" · "웹에서 검색할 순 없니".
+fn is_self_grow_command(low: &str) -> bool {
+    let learn = ["공부", "학습", "배워", "배우"]
+        .iter()
+        .any(|k| low.contains(k));
+    let web = ["검색", "찾아", "알아봐", "조사"]
+        .iter()
+        .any(|k| low.contains(k));
+    let web_place = low.contains("네이버")
+        || low.contains("naver")
+        || low.contains("인터넷")
+        || low.contains("웹");
+    if learn && (web || web_place) {
+        return true;
+    }
+    // "스스로/혼자" + 학습 동사
+    if learn && (low.contains("스스로") || low.contains("혼자") || low.contains("알아서")) {
+        return true;
+    }
+    // "웹에서 검색할 순 없니" 처럼 검색이 안 된다고 물어보는 말
+    if web_place
+        && web
+        && (low.contains("없니")
+            || low.contains("없어")
+            || low.contains("못하")
+            || low.contains("못 해")
+            || low.contains("못해")
+            || low.contains("안 되")
+            || low.contains("안되"))
+    {
+        return true;
+    }
+    false
 }
 
 /// 지식 질문에서 검색어만 뽑는다. 지식 질문이 아니면 `None`.
@@ -1146,13 +1502,19 @@ pub fn extract_query(text: &str) -> String {
     let mut s = text.to_string();
     let drop = [
         "검색해서 기억해 둬", "검색해서 기억해줘", "검색해서 기억해", "검색해서 알려줘",
+        "검색해서 공부해", "검색해서 공부하자", "찾아서 공부해",
         "검색해서", "찾아서 기억해 둬", "찾아서 기억해줘", "찾아서 기억해", "찾아서",
         "네이버에서", "네이버에", "네이버로", "네이버", "인터넷에서", "인터넷으로", "인터넷",
+        "웹에서", "웹으로", "웹 검색", "웹",
         "검색해 주세요", "검색해 줘", "검색해 둬", "검색해줘", "검색해", "검색",
         "찾아 주세요", "찾아 줘", "찾아봐", "찾아봐 줘",
         "알아봐 주세요", "알아봐 줘", "알아봐줘", "알아봐",
         "조사해 주세요", "조사해", "조사",
-        "기억해 둬", "기억해줘", "기억해", "학습해", "저장해",
+        "할 순 없니", "할 수 없니", "순 없니", "수 없니", "할 순 없어", "할 수 없어",
+        "공부해 봐", "공부해봐", "공부하자", "공부해", "공부",
+        "학습해 봐", "학습해봐", "학습해", "배워 봐", "배워봐", "배워", "배우자",
+        "스스로", "혼자", "알아서", "해 봐",
+        "기억해 둬", "기억해줘", "기억해", "저장해",
         "좀", "다시", "빨리",
     ];
     for d in drop {
@@ -1162,6 +1524,7 @@ pub fn extract_query(text: &str) -> String {
     // 남은 후행 조사/어미("줘", "해 줘" → "줘" …)를 낱말 단위로 제거
     const TAIL: &[&str] = &[
         "줘", "줘요", "주세요", "해줘", "해", "해요", "좀", "제발", "부탁해", "알려줘", "알려줘요",
+        "봐", "봐요", "보자",
     ];
     while let Some(last) = parts.last() {
         if TAIL.contains(last) {
@@ -1175,7 +1538,8 @@ pub fn extract_query(text: &str) -> String {
         .trim_matches(|c: char| c.is_whitespace() || c == ',' || c == '?' || c == '.' || c == '!')
         .to_string();
     if cleaned.is_empty() {
-        text.trim().to_string()
+        // 주제가 없는 요청("웹에서 검색해서 공부해")은 빈 문자열 — 호출부가 스스로 성장으로 보낸다.
+        String::new()
     } else {
         cleaned
     }
@@ -1492,6 +1856,187 @@ mod tests {
         let mut a = Agent::open(&d).unwrap();
         let out = a.dispatch("{not json");
         assert!(out.contains("\"ok\":false"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // ---------------------------------------------------- 스스로 성장(1.0.5)
+
+    #[test]
+    fn self_grow_intent_branches() {
+        // "공부"가 들어간 학습 요청은 성장 현황(Growth)으로 빠지지 않는다.
+        assert_eq!(
+            detect_intent("웹에서 검색해서 공부해"),
+            Intent::SelfGrow {
+                query: String::new()
+            }
+        );
+        assert_eq!(
+            detect_intent("스스로 공부해 봐"),
+            Intent::SelfGrow {
+                query: String::new()
+            }
+        );
+        assert_eq!(
+            detect_intent("웹에서 검색할 순 없니"),
+            Intent::SelfGrow {
+                query: String::new()
+            }
+        );
+        // 주제가 있으면 그 주제를 학습한다.
+        assert_eq!(
+            detect_intent("네이버에서 양자컴퓨터 공부해"),
+            Intent::NaverLearn {
+                query: "양자컴퓨터".into()
+            }
+        );
+        // 기존 성장 현황 테스트는 그대로 통과한다.
+        assert_eq!(detect_intent("성장 현황"), Intent::Growth);
+        assert_eq!(detect_intent("얼마나 성장했어"), Intent::Growth);
+        assert_eq!(detect_intent("얼마나 컸어?"), Intent::Growth);
+    }
+
+    #[test]
+    fn self_grow_topic_prefers_pending_then_chain_then_seed() {
+        let d = tmpdir("grow-topic");
+        let mut a = Agent::open(&d).unwrap();
+
+        // 1) 답하지 못한 질문이 있으면 그것부터.
+        assert!(a.store.mark_pending("양자컴퓨터 원리"));
+        let (topic, source) = a.next_self_grow_topic();
+        assert_eq!(topic, "양자컴퓨터 원리");
+        assert_eq!(source, "pending");
+
+        // 2) 기억에서 아직 검색하지 않은 연관 낱말(꼬리물기).
+        a.store.clear_pending("양자컴퓨터 원리");
+        a.store
+            .add(Entry {
+                kind: "naver".into(),
+                query: "광합성".into(),
+                title: "광합성".into(),
+                summary: "식물이 빛을 이용해 양분을 만든다".into(),
+                facts: vec![
+                    "식물이 빛을 이용해 양분을 만든다".into(),
+                    "엽록체에서 일어난다".into(),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        let (topic, source) = a.next_self_grow_topic();
+        assert_eq!(source, "chain", "{topic} / {source}");
+        assert!(!topic.is_empty());
+        assert_ne!(topic, "광합성");
+        assert!(!a.store.has_searched(&topic));
+
+        // 3) 단서가 없으면 기본 씨앗 주제.
+        let d2 = tmpdir("grow-seed");
+        let a2 = Agent::open(&d2).unwrap();
+        let (seed, source) = a2.next_self_grow_topic();
+        assert_eq!(source, "seed");
+        assert_eq!(seed, SELF_GROW_SEEDS[0]);
+
+        // 이미 배운 씨앗은 다음 후보에서 빠진다.
+        let mut a3 = Agent::open(&d2).unwrap();
+        a3.store
+            .add_grow_log(GrowLogEntry {
+                ts: now_unix(),
+                query: SELF_GROW_SEEDS[0].into(),
+                status: "learned".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let (next, _) = a3.next_self_grow_topic();
+        assert_ne!(next, SELF_GROW_SEEDS[0]);
+        assert!(a3.store.has_searched(SELF_GROW_SEEDS[0]));
+
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    const GROW_HTML: &str = "<html><head><title>양자컴퓨터 - 위키백과</title></head><body>\
+        <p>양자컴퓨터는 큐비트를 사용해 계산하는 컴퓨터다.</p>\
+        <p>중첩과 얽힘을 이용해 특정 문제를 빠르게 푼다.</p></body></html>";
+
+    #[test]
+    fn self_grow_step_stores_memory_and_updates_lora() {
+        let d = tmpdir("grow-step");
+        let mut a = Agent::open(&d).unwrap();
+        a.load_model("tests/fixtures/tiny.rma300").unwrap();
+        let steps0 = a.adapter.as_ref().unwrap().steps;
+
+        let js = a.dispatch(&format!(
+            "{{\"tool\":\"self_grow.step\",\"query\":\"양자컴퓨터\",\"url\":\"https://x\",\"html\":{},\"source\":\"seed\"}}",
+            crate::json::quote(GROW_HTML)
+        ));
+        let j = Json::parse(&js).unwrap();
+        assert_eq!(j.get("ok").unwrap().as_bool(), Some(true), "{js}");
+        assert_eq!(j.get("status").unwrap().as_str(), Some("learned"), "{js}");
+        assert_eq!(j.get("new_memories").unwrap().as_i64(), Some(1), "{js}");
+        assert_eq!(a.store.len(), 1);
+
+        // LoRA 어댑터가 같은 걸음에서 1~2 스텝 이상 실제로 학습된다.
+        let steps1 = a.adapter.as_ref().unwrap().steps;
+        assert!(steps1 > steps0, "{steps0} → {steps1}");
+        assert!(
+            j.get("adapter_step_delta").unwrap().as_i64().unwrap() > 0,
+            "{js}"
+        );
+        let log = a.store.grow_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].status, "learned");
+        assert!(log[0].adapter_steps_after > log[0].adapter_steps_before);
+        assert!(log[0].loss_after.is_finite());
+        assert!(!log[0].title.is_empty());
+
+        // 성장 JSON·로그 JSON 에도 드러난다.
+        let g = a.growth();
+        assert_eq!(g.get("grow_log_count").unwrap().as_i64(), Some(1));
+        assert_eq!(g.get("grow_learned_count").unwrap().as_i64(), Some(1));
+        assert_eq!(
+            g.get("last_grow_topic").unwrap().as_str(),
+            Some("양자컴퓨터")
+        );
+        let gl = Json::parse(&a.dispatch("{\"tool\":\"grow.log\",\"limit\":5}")).unwrap();
+        assert_eq!(gl.get("items").unwrap().as_arr().unwrap().len(), 1);
+
+        // 같은 문서를 또 배우면 중복으로 저장하지 않고 LoRA 도 더 학습하지 않는다.
+        let before = a.adapter.as_ref().unwrap().steps;
+        let js2 = a.dispatch(&format!(
+            "{{\"tool\":\"self_grow.step\",\"query\":\"양자컴퓨터\",\"url\":\"https://x\",\"html\":{},\"source\":\"chain\"}}",
+            crate::json::quote(GROW_HTML)
+        ));
+        let j2 = Json::parse(&js2).unwrap();
+        assert_eq!(j2.get("status").unwrap().as_str(), Some("duplicate"), "{js2}");
+        assert_eq!(a.store.len(), 1, "중복 기억은 늘지 않는다");
+        assert_eq!(a.adapter.as_ref().unwrap().steps, before);
+        assert_eq!(a.store.grow_log().len(), 2);
+
+        // 알림 백오프 판단용 상태값도 남는다.
+        assert_eq!(a.store.grow_log().last().unwrap().status, "duplicate");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn self_grow_step_rejects_empty_and_blocked_pages() {
+        let d = tmpdir("grow-bad");
+        let mut a = Agent::open(&d).unwrap();
+        // 빈 글은 저장하지 않고 error 로그만 남긴다.
+        let out = a.dispatch("{\"tool\":\"self_grow.step\",\"query\":\"빈글\",\"url\":\"https://x\",\"html\":\"\"}");
+        let j = Json::parse(&out).unwrap();
+        assert_eq!(j.get("ok").unwrap().as_bool(), Some(false), "{out}");
+        assert_eq!(a.store.len(), 0);
+        assert_eq!(a.store.grow_log().len(), 1);
+        assert_eq!(a.store.grow_log()[0].status, "error");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn self_grow_guide_turns_off_growth_status() {
+        let d = tmpdir("grow-guide");
+        let mut a = Agent::open(&d).unwrap();
+        let r = a.chat("웹에서 검색해서 공부해").unwrap();
+        assert_eq!(r.intent, "self_grow", "{}", r.text);
+        assert!(r.text.contains("스스로 성장"), "{}", r.text);
+        assert!(r.text.contains("다음 주제"), "{}", r.text);
         let _ = fs::remove_dir_all(&d);
     }
 }

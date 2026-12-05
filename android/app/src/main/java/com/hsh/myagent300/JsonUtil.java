@@ -109,6 +109,20 @@ public final class JsonUtil {
         return out;
     }
 
+    /** 문자열 배열 필드(예: 대기 주제 목록)를 그대로 읽는다. */
+    @SuppressWarnings("unchecked")
+    public static List<Object> listRaw(Map<String, Object> m, String key) {
+        List<Object> out = new ArrayList<>();
+        if (m == null) {
+            return out;
+        }
+        Object v = m.get(key);
+        if (v instanceof List) {
+            out.addAll((List<Object>) v);
+        }
+        return out;
+    }
+
     // ------------------------------------------------------------ parser
 
     private void ws() {

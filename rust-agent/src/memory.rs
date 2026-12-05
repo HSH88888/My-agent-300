@@ -1,9 +1,11 @@
 //! 오프라인 영구 기억 저장소.
 //!
 //! - 파일 기반 DB: `knowledge.jsonl` (한 줄 = 한 기억), `feedback.jsonl` (교정 기록),
-//!   `growth.json` (성장 기준치·타임라인).
+//!   `growth.json` (성장 기준치·타임라인), `grow_log.jsonl` (스스로 성장 학습 로그),
+//!   `pending.jsonl` (아직 답하지 못한 주제 = 다음 학습 후보).
 //! - 검색: BM25(토큰) + 문자 바이그램 Dice 유사도 혼합 → 네트워크 없이 동작.
 //! - 성장 통계: 처음 기준치(initial_*) 대비 현재 기억 수·용량·증가분.
+//! - 꼬리물기: 기억에서 아직 검색하지 않은 연관 낱말을 뽑아 다음 학습 주제로 돌려준다.
 //!
 //! 한국어는 형태소 분석기 없이 음절 바이그램으로 색인해 조사 변화에 강하게 만든다.
 
@@ -216,10 +218,105 @@ impl Growth {
     }
 }
 
+/// 스스로 성장 한 걸음의 기록(`grow_log.jsonl`).
+///
+/// "언제, 무슨 검색어를 찾아, 무엇을 기억했고, LoRA 스텝/loss 가 어떻게 변했는지"를
+/// 한 줄로 남겨 성장 탭의 실시간 학습 로그가 시간순으로 보여 준다.
+#[derive(Debug, Clone, Default)]
+pub struct GrowLogEntry {
+    pub ts: u64,
+    pub query: String,
+    pub title: String,
+    pub url: String,
+    /// 주제를 고른 이유 — pending(미해결 질문) | chain(꼬리물기) | seed(기본 씨앗) | manual
+    pub source: String,
+    /// learned | duplicate | error
+    pub status: String,
+    pub note: String,
+    pub new_memories: usize,
+    pub facts: usize,
+    pub adapter_steps_before: u64,
+    pub adapter_steps_after: u64,
+    pub loss_before: f32,
+    pub loss_after: f32,
+}
+
+impl GrowLogEntry {
+    pub fn to_json(&self) -> Json {
+        let mut o = Json::obj();
+        o.set("ts", Json::Num(self.ts as f64));
+        o.set("query", Json::Str(self.query.clone()));
+        o.set("title", Json::Str(self.title.clone()));
+        o.set("url", Json::Str(self.url.clone()));
+        o.set("source", Json::Str(self.source.clone()));
+        o.set("status", Json::Str(self.status.clone()));
+        o.set("note", Json::Str(self.note.clone()));
+        o.set("new_memories", Json::Num(self.new_memories as f64));
+        o.set("facts", Json::Num(self.facts as f64));
+        o.set(
+            "adapter_steps_before",
+            Json::Num(self.adapter_steps_before as f64),
+        );
+        o.set(
+            "adapter_steps_after",
+            Json::Num(self.adapter_steps_after as f64),
+        );
+        o.set(
+            "adapter_step_delta",
+            Json::Num(self.adapter_steps_after.saturating_sub(self.adapter_steps_before) as f64),
+        );
+        o.set("loss_before", Json::Num(self.loss_before as f64));
+        o.set("loss_after", Json::Num(self.loss_after as f64));
+        o
+    }
+
+    pub fn from_json(j: &Json) -> GrowLogEntry {
+        GrowLogEntry {
+            ts: j.f64_at("ts").unwrap_or(0.0) as u64,
+            query: j.str_at("query").unwrap_or_default(),
+            title: j.str_at("title").unwrap_or_default(),
+            url: j.str_at("url").unwrap_or_default(),
+            source: j.str_at("source").unwrap_or_default(),
+            status: j.str_at("status").unwrap_or_default(),
+            note: j.str_at("note").unwrap_or_default(),
+            new_memories: j.f64_at("new_memories").unwrap_or(0.0) as usize,
+            facts: j.f64_at("facts").unwrap_or(0.0) as usize,
+            adapter_steps_before: j.f64_at("adapter_steps_before").unwrap_or(0.0) as u64,
+            adapter_steps_after: j.f64_at("adapter_steps_after").unwrap_or(0.0) as u64,
+            loss_before: j.f64_at("loss_before").unwrap_or(0.0) as f32,
+            loss_after: j.f64_at("loss_after").unwrap_or(0.0) as f32,
+        }
+    }
+
+    /// 한 줄 요약 — 알림·로그용.
+    pub fn one_line(&self) -> String {
+        let mark = match self.status.as_str() {
+            "learned" => "🌱",
+            "duplicate" => "↔",
+            _ => "⚠",
+        };
+        let mut s = format!("{mark} {}", self.query);
+        if self.new_memories > 0 {
+            s.push_str(&format!(" · 기억 +{}", self.new_memories));
+        }
+        let d = self.adapter_steps_after.saturating_sub(self.adapter_steps_before);
+        if d > 0 {
+            s.push_str(&format!(" · LoRA +{}스텝", d));
+        }
+        if !self.note.is_empty() && self.status != "learned" {
+            s.push_str(&format!(" ({})", self.note));
+        }
+        s
+    }
+}
+
 pub struct MemoryStore {
     pub dir: PathBuf,
     entries: Vec<Entry>,
     feedback: Vec<Feedback>,
+    grow_log: Vec<GrowLogEntry>,
+    /// 아직 답하지 못한 주제(오래된 것 먼저). 다음 학습 주제 1순위.
+    pending: Vec<(u64, String)>,
     df: HashMap<String, usize>,
     avgdl: f32,
     doc_lens: Vec<usize>,
@@ -239,6 +336,8 @@ impl MemoryStore {
             dir: dir.clone(),
             entries: Vec::new(),
             feedback: Vec::new(),
+            grow_log: Vec::new(),
+            pending: Vec::new(),
             df: HashMap::new(),
             avgdl: 0.0,
             doc_lens: Vec::new(),
@@ -258,6 +357,12 @@ impl MemoryStore {
     }
     pub fn growth_path(&self) -> PathBuf {
         self.dir.join("growth.json")
+    }
+    pub fn grow_log_path(&self) -> PathBuf {
+        self.dir.join("grow_log.jsonl")
+    }
+    pub fn pending_path(&self) -> PathBuf {
+        self.dir.join("pending.jsonl")
     }
 
     fn reload(&mut self) -> Result<()> {
@@ -286,6 +391,42 @@ impl MemoryStore {
                 if let Ok(j) = Json::parse(line) {
                     if let Some(f) = Feedback::from_json(&j) {
                         self.feedback.push(f);
+                    }
+                }
+            }
+        }
+        // 스스로 성장 로그(최근 것만 메모리에 — 파일은 그대로 둔다)
+        self.grow_log.clear();
+        if let Ok(s) = fs::read_to_string(self.grow_log_path()) {
+            for line in s.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(j) = Json::parse(line) {
+                    self.grow_log.push(GrowLogEntry::from_json(&j));
+                }
+            }
+        }
+        if self.grow_log.len() > 1000 {
+            let drop = self.grow_log.len() - 1000;
+            self.grow_log.drain(0..drop);
+        }
+        // 아직 답하지 못한 주제
+        self.pending.clear();
+        if let Ok(s) = fs::read_to_string(self.pending_path()) {
+            for line in s.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(j) = Json::parse(line) {
+                    let q = j.str_at("query").unwrap_or_default();
+                    if !q.trim().is_empty()
+                        && !self.pending.iter().any(|(_, x)| normalize_topic(x) == normalize_topic(&q))
+                    {
+                        self.pending
+                            .push((j.f64_at("ts").unwrap_or(0.0) as u64, q));
                     }
                 }
             }
@@ -583,6 +724,239 @@ impl MemoryStore {
         Some(s)
     }
 
+    // ------------------------------------------------------------- 스스로 성장
+
+    /// 학습 로그 전체(오래된 것부터).
+    pub fn grow_log(&self) -> &[GrowLogEntry] {
+        &self.grow_log
+    }
+
+    pub fn grow_log_count(&self) -> usize {
+        self.grow_log.len()
+    }
+
+    /// 실제로 새로 배운 걸음 수(중복·오류 제외).
+    pub fn count_grow_learned(&self) -> usize {
+        self.grow_log.iter().filter(|e| e.status == "learned").count()
+    }
+
+    /// 학습 로그 한 줄 추가(파일 append).
+    pub fn add_grow_log(&mut self, e: GrowLogEntry) -> Result<GrowLogEntry> {
+        let mut e = e;
+        if e.ts == 0 {
+            e.ts = now_unix();
+        }
+        let line = e.to_json().dumps();
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.grow_log_path())?;
+            writeln!(f, "{line}")?;
+            f.flush()?;
+        }
+        self.grow_log.push(e.clone());
+        // 메모리에도 로그에도 무한히 쌓지 않는다(최근 2000줄).
+        if self.grow_log.len() > 2000 {
+            let drop = self.grow_log.len() - 2000;
+            self.grow_log.drain(0..drop);
+            let _ = self.rewrite_grow_log();
+        }
+        Ok(e)
+    }
+
+    fn rewrite_grow_log(&self) -> Result<()> {
+        let tmp = self.dir.join("grow_log.jsonl.tmp");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            for e in &self.grow_log {
+                writeln!(f, "{}", e.to_json().dumps())?;
+            }
+            f.flush()?;
+        }
+        fs::rename(&tmp, self.grow_log_path())?;
+        Ok(())
+    }
+
+    /// 최신 로그부터 limit 개.
+    pub fn grow_log_recent(&self, limit: usize) -> Vec<GrowLogEntry> {
+        self.grow_log.iter().rev().take(limit).cloned().collect()
+    }
+
+    /// 이미 학습(또는 중복 확인)한 주제인가.
+    pub fn has_searched(&self, topic: &str) -> bool {
+        let t = normalize_topic(topic);
+        if t.is_empty() {
+            return true;
+        }
+        self.grow_log.iter().any(|e| {
+            (e.status == "learned" || e.status == "duplicate") && normalize_topic(&e.query) == t
+        })
+    }
+
+    /// 같은 주제의 네이버 기억이 이미 있는가(중복 저장 방지).
+    pub fn has_naver_entry(&self, query: &str, title: &str) -> bool {
+        let q = normalize_topic(query);
+        let ti = normalize_topic(title);
+        self.entries.iter().any(|e| {
+            if e.kind != "naver" {
+                return false;
+            }
+            let eq = normalize_topic(&e.query) == q;
+            let et = !ti.is_empty() && normalize_topic(&e.title) == ti;
+            eq || et
+        })
+    }
+
+    /// 답하지 못한 주제를 다음 학습 후보에 넣는다. 이미 있으면 false.
+    pub fn mark_pending(&mut self, query: &str) -> bool {
+        let q = query.trim();
+        if q.is_empty() {
+            return false;
+        }
+        if self.pending.iter().any(|(_, x)| normalize_topic(x) == normalize_topic(q)) {
+            return false;
+        }
+        if self.has_searched(q) {
+            return false;
+        }
+        let ts = now_unix();
+        let line = format!(
+            "{{\"ts\":{ts},\"query\":{}}}",
+            crate::json::quote(q)
+        );
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.pending_path())
+        {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+        self.pending.push((ts, q.to_string()));
+        true
+    }
+
+    pub fn pending_topics(&self) -> Vec<String> {
+        self.pending.iter().map(|(_, q)| q.clone()).collect()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// 학습을 마쳤거나 더 이상 필요 없는 대기 주제를 뺸다.
+    pub fn clear_pending(&mut self, query: &str) -> bool {
+        let t = normalize_topic(query);
+        let before = self.pending.len();
+        self.pending.retain(|(_, x)| normalize_topic(x) != t);
+        if self.pending.len() == before {
+            return false;
+        }
+        let tmp = self.dir.join("pending.jsonl.tmp");
+        let mut buf = String::new();
+        for (ts, q) in &self.pending {
+            buf.push_str(&format!(
+                "{{\"ts\":{ts},\"query\":{}}}\n",
+                crate::json::quote(q)
+            ));
+        }
+        if fs::write(&tmp, buf).is_ok() {
+            let _ = fs::rename(&tmp, self.pending_path());
+        }
+        true
+    }
+
+    /// 기억 텍스트에서 아직 검색하지 않은 연관 낱말을 뽑는다(꼬리물기).
+    ///
+    /// 형태소 분석기 없이 공백 단위 낱말과 조사만 다듬는다. 최근 기억에서 여러 번
+    /// 나온 낱말을 우선하고, 이미 검색한 주제·기억의 제목은 뺀다.
+    pub fn unseen_keywords(&self, limit: usize) -> Vec<String> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut first_seen: HashMap<String, usize> = HashMap::new();
+        let mut known: Vec<String> = Vec::new();
+        for e in &self.entries {
+            known.push(normalize_topic(&e.query));
+            known.push(normalize_topic(&e.title));
+        }
+        for e in &self.grow_log {
+            known.push(normalize_topic(&e.query));
+        }
+        for (idx, e) in self.entries.iter().rev().enumerate() {
+            if idx >= 80 {
+                break;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            // 제목은 이미 그 주제 자신이라 후보에서 뺄다(주제와 연관된 본문 낱말만).
+            parts.push(e.query.clone());
+            for f in &e.facts {
+                parts.push(f.clone());
+            }
+            for p in parts {
+                for raw in p.split_whitespace() {
+                    let w = clean_word(raw);
+                    if w.is_empty() {
+                        continue;
+                    }
+                    let n = normalize_topic(&w);
+                    if n.is_empty() || known.iter().any(|k| k == &n) {
+                        continue;
+                    }
+                    if self.has_searched(&w) {
+                        continue;
+                    }
+                    *counts.entry(w.clone()).or_insert(0) += 1;
+                    first_seen.entry(w).or_insert(idx);
+                }
+            }
+        }
+        let mut items: Vec<(String, usize, usize)> = counts
+            .into_iter()
+            .map(|(w, c)| {
+                let f = *first_seen.get(&w).unwrap_or(&usize::MAX);
+                (w, c, f)
+            })
+            .collect();
+        // 여러 번 나온 낱말 → 긴 낱말(주제어일 가능성) → 최근 기억에 나온 낱말 순.
+        items.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(b.0.chars().count().cmp(&a.0.chars().count()))
+                .then(a.2.cmp(&b.2))
+                .then(a.0.cmp(&b.0))
+        });
+        items.into_iter().take(limit).map(|(w, _, _)| w).collect()
+    }
+
+    pub fn grow_log_json(&self, limit: usize) -> Json {
+        let mut o = Json::obj();
+        o.set("ok", Json::Bool(true));
+        o.set("count", Json::Num(self.grow_log.len() as f64));
+        o.set("pending", Json::Num(self.pending.len() as f64));
+        let items: Vec<Json> = self
+            .grow_log
+            .iter()
+            .rev()
+            .take(limit.max(1))
+            .map(|e| e.to_json())
+            .collect();
+        o.set("items", Json::Arr(items));
+        if let Some(last) = self.grow_log.last() {
+            o.set("last_query", Json::Str(last.query.clone()));
+            o.set("last_ts", Json::Num(last.ts as f64));
+            o.set("last_status", Json::Str(last.status.clone()));
+        }
+        let mut pend: Vec<Json> = Vec::new();
+        for q in self.pending.iter().take(10) {
+            pend.push(Json::Str(q.1.clone()));
+        }
+        o.set("pending_topics", Json::Arr(pend));
+        o
+    }
+
     // ------------------------------------------------------------- 성장
 
     pub fn record_growth(&mut self) {
@@ -678,6 +1052,89 @@ fn parse_seq(id: &str) -> u64 {
 }
 
 // ------------------------------------------------------------- 토큰화/유사도
+
+/// 주제 비교용 정규화 — 소문자, 공백 하나, 앞뒤 구두점 제거.
+pub fn normalize_topic(s: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for c in s.trim().chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c.to_ascii_lowercase());
+    }
+    out.trim_matches(|c: char| {
+        c.is_whitespace() || "?.!,~'\"»】)]}".contains(c)
+    })
+    .to_string()
+}
+
+/// 기억 문장에서 다음 학습 후보가 될 낱말만 남긴다(조사·군더더기·숫자 제거).
+fn clean_word(raw: &str) -> String {
+    const DROP: &[&str] = &[
+        "있습니다", "합니다", "입니다", "합니다", "입니다", "대한", "대해", "대해서", "에서",
+        "으로", "그리고", "또는", "때문", "경우", "위한", "하는", "되는", "있다", "없다",
+        "한다", "된다", "같은", "다른", "여러", "모든", "일부", "가장", "매우", "정도",
+        "이후", "이전", "당시", "지금", "우리", "관련", "내용", "정보", "문서", "페이지",
+        "검색", "네이버", "결과", "오늘", "내일", "이런", "저런", "어떤", "따라", "많이",
+        "이번", "지난", "해당", "통해", "라고", "라는", "이라", "보다", "부터", "까지",
+        "모두", "백과", "백과사전", "사전", "위키", "위키백과", "뉴스", "기사", "블로그",
+        "카페", "지식", "정의", "의미", "사용", "이용", "다음", "여기", "거기", "저기",
+        "무엇", "그것", "이것", "저것", "하나", "사람", "때문에", "그러나", "하지만",
+        "또한", "따라서", "네이버", "검색결과", "출처", "면적", "인구",
+    ];
+    let mut w: String = raw
+        .trim_matches(|c: char| c.is_whitespace() || "\"'“”‘’()[]{}<>「」『』,;:·…?!.~-—/\\".contains(c))
+        .to_string();
+    // 끝에 붙은 조사·서술어만 한 번 뗀다("광합성은" → "광합성").
+    for p in ["에서는", "이라는", "라고는", "에서", "에게", "으로", "라도", "은", "는", "이", "가", "을", "를", "의", "에", "도", "만", "와", "과"] {
+        if let Some(stem) = w.strip_suffix(p) {
+            if stem.chars().count() >= 2 {
+                w = stem.to_string();
+                break;
+            }
+        }
+    }
+    let n = w.chars().count();
+    if n < 2 || n > 16 {
+        return String::new();
+    }
+    if DROP.contains(&w.as_str()) {
+        return String::new();
+    }
+    // 한글·영문이 하나도 없으면(숫자·기호만) 버린다.
+    if !w.chars().any(|c| c.is_alphabetic()) {
+        return String::new();
+    }
+    // 문장 부호가 섞인 낱말은 문장 조각이므로 버린다.
+    if w.chars().any(|c| "?!,;:()[]{}<>\"'“”‘’".contains(c)) {
+        return String::new();
+    }
+    // "만든다"·"일어난다"처럼 서술어로 끝나는 낱말은 주제가 되기 어렵다(두 글자 명사는 보호).
+    if w.chars().count() >= 3
+        && (w.ends_with("다")
+            || w.ends_with("요")
+            || w.ends_with("며")
+            || w.ends_with("고")
+            || w.ends_with("서")
+            || w.ends_with("로")
+            || w.ends_with("게")
+            || w.ends_with("해")
+            || w.ends_with("하"))
+    {
+        return String::new();
+    }
+    // 숫자가 섞인 낱말("0과")은 주제가 아니다.
+    if w.chars().any(|c| c.is_ascii_digit()) {
+        return String::new();
+    }
+    w
+}
 
 /// 검색용 토큰: 소문자, 단어 + 한글 음절 바이그램.
 pub fn tokenize(s: &str) -> Vec<String> {

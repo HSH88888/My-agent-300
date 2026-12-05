@@ -89,4 +89,34 @@ public class IntentRouterTest {
     public void stockCommandNeedsTickerOrPrice() {
         assertFalse(IntentRouter.route("주식 판단이 어려워").kind == IntentRouter.Kind.STOCK);
     }
+
+    // ------------------------------------------------- 스스로 성장(1.0.5)
+
+    @Test
+    public void selfGrowPhrasesDoNotFallIntoGrowthStatus() {
+        assertEquals(IntentRouter.Kind.SELF_GROW, IntentRouter.route("웹에서 검색해서 공부해").kind);
+        assertEquals(IntentRouter.Kind.SELF_GROW, IntentRouter.route("스스로 공부해 봐").kind);
+        assertEquals(IntentRouter.Kind.SELF_GROW, IntentRouter.route("웹에서 검색할 순 없니").kind);
+        assertTrue(IntentRouter.isSelfGrowCommand("스스로 공부해 봐"));
+        assertTrue(IntentRouter.isSelfGrowCommand("웹에서 검색할 순 없니"));
+        assertFalse(IntentRouter.isSelfGrowCommand("얼마나 성장했어"));
+    }
+
+    @Test
+    public void selfGrowWithTopicLearnsThatTopic() {
+        IntentRouter.Route r = IntentRouter.route("네이버에서 양자컴퓨터 공부해");
+        assertEquals(IntentRouter.Kind.LEARN_NAVER, r.kind);
+        assertEquals("양자컴퓨터", r.query);
+        assertEquals("", IntentRouter.selfGrowQuery("웹에서 검색해서 공부해"));
+        // 기존 extractQuery 는 빈 검색어일 때 원문을 돌려준다(호환 유지)
+        assertFalse(IntentRouter.extractQuery("네이버에서 검색").isEmpty());
+        assertEquals("비트코인 시세", IntentRouter.selfGrowQuery("네이버에서 비트코인 시세 검색해 줘"));
+    }
+
+    @Test
+    public void growthStatusStaysGrowth() {
+        assertEquals(IntentRouter.Kind.GROWTH, IntentRouter.route("성장 현황").kind);
+        assertEquals(IntentRouter.Kind.GROWTH, IntentRouter.route("얼마나 성장했어").kind);
+        assertEquals(IntentRouter.Kind.GROWTH, IntentRouter.route("얼마나 컸어?").kind);
+    }
 }

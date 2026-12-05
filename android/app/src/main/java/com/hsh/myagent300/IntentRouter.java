@@ -11,6 +11,8 @@ public final class IntentRouter {
 
     public enum Kind {
         LEARN_NAVER,
+        /** "웹에서 검색해서 공부해" — 주제가 없으면 앱이 [스스로 성장] 을 켜고 안내한다. */
+        SELF_GROW,
         GROWTH,
         LIST,
         FORGET,
@@ -45,19 +47,26 @@ public final class IntentRouter {
 
     private static final String[] STRIP_WORDS = {
         "검색해서 기억해 둬", "검색해서 기억해줘", "검색해서 기억해", "검색해서 알려줘",
+        "검색해서 공부해", "검색해서 공부하자", "찾아서 공부해",
         "검색해서", "찾아서 기억해 둬", "찾아서 기억해줘", "찾아서 기억해", "찾아서",
         "네이버에서", "네이버에", "네이버로", "네이버", "인터넷에서", "인터넷으로", "인터넷",
+        "웹에서", "웹으로", "웹 검색", "웹",
         "검색해 주세요", "검색해 줘", "검색해 둬", "검색해줘", "검색해", "검색",
         "찾아 주세요", "찾아 줘", "찾아봐 줘", "찾아봐",
         "알아봐 주세요", "알아봐 줘", "알아봐줘", "알아봐",
         "조사해 주세요", "조사해", "조사",
-        "기억해 둬", "기억해줘", "기억해", "학습해", "저장해",
+        "할 순 없니", "할 수 없니", "순 없니", "수 없니", "할 순 없어", "할 수 없어",
+        "공부해 봐", "공부해봐", "공부하자", "공부해", "공부",
+        "학습해 봐", "학습해봐", "학습해", "배워 봐", "배워봐", "배워", "배우자",
+        "스스로", "혼자", "알아서", "해 봐",
+        "기억해 둬", "기억해줘", "기억해", "저장해",
         "좀", "다시", "빨리"
     };
 
     /** 검색어 끝에 남기 쉬운 군더더기(후행 조사/어미) — 낱말 단위로 걷어 낸다. */
     private static final String[] TAIL_WORDS = {
-        "줘", "줘요", "주세요", "해줘", "해", "해요", "좀", "제발", "부탁해", "알려줘", "알려줘요"
+        "줘", "줘요", "주세요", "해줘", "해", "해요", "좀", "제발", "부탁해", "알려줘", "알려줘요",
+        "봐", "봐요", "보자"
     };
 
     private IntentRouter() {
@@ -71,7 +80,8 @@ public final class IntentRouter {
             return new Route(Kind.STOCK, t, "");
         }
 
-        boolean web = low.contains("네이버") || low.contains("naver") || low.contains("인터넷");
+        boolean web = low.contains("네이버") || low.contains("naver") || low.contains("인터넷")
+                || low.contains("웹에서") || low.contains("웹 검색");
         boolean search = false;
         for (String w : SEARCH_WORDS) {
             if (low.contains(w)) {
@@ -79,9 +89,17 @@ public final class IntentRouter {
                 break;
             }
         }
+        // "웹에서 검색해서 공부해" · "스스로 공부해 봐" — 공부 의도는 성장 현황보다 먼저 본다.
+        if (isSelfGrowCommand(low)) {
+            String q = selfGrowQuery(t);
+            return q.isEmpty() ? new Route(Kind.SELF_GROW, "", "")
+                    : new Route(Kind.LEARN_NAVER, q, "");
+        }
         if (web && (search || low.contains("기억해") || low.contains("학습"))
                 && !low.contains("기억 목록")) {
-            return new Route(Kind.LEARN_NAVER, extractQuery(t), "");
+            String q = extractQuery(t);
+            return q.isEmpty() ? new Route(Kind.SELF_GROW, "", "")
+                    : new Route(Kind.LEARN_NAVER, q, "");
         }
         if (low.contains("기억") && (low.contains("목록") || low.contains("보여")
                 || low.contains("리스트") || low.contains("뭐뭐"))) {
@@ -209,6 +227,19 @@ public final class IntentRouter {
         if (text == null) {
             return "";
         }
+        String s = stripQueryWords(text);
+        return s.isEmpty() ? text.trim() : s;
+    }
+
+    /**
+     * 스스로 성장 주제 — 같은 규칙으로 걷어 내되 남는 게 없으면 빈 문자열.
+     * ("웹에서 검색해서 공부해" → "" → 앱이 [스스로 성장] 안내·켜기로 간다)
+     */
+    public static String selfGrowQuery(String text) {
+        return text == null ? "" : stripQueryWords(text);
+    }
+
+    private static String stripQueryWords(String text) {
         String s = text;
         for (String w : STRIP_WORDS) {
             s = s.replace(w, " ");
@@ -230,9 +261,6 @@ public final class IntentRouter {
             }
             end--;
         }
-        if (end == 0) {
-            return text.trim();
-        }
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < end; i++) {
             if (i > 0) {
@@ -240,7 +268,30 @@ public final class IntentRouter {
             }
             sb.append(parts[i]);
         }
-        return sb.toString();
+        return sb.toString().trim();
+    }
+
+    /** 스스로 공부하라는 요청인가 — 러스트 {@code tools::is_self_grow_command} 와 같은 규칙. */
+    public static boolean isSelfGrowCommand(String low) {
+        if (low == null) {
+            return false;
+        }
+        boolean learn = low.contains("공부") || low.contains("학습") || low.contains("배워")
+                || low.contains("배우");
+        boolean search = low.contains("검색") || low.contains("찾아") || low.contains("알아봐")
+                || low.contains("조사");
+        boolean webPlace = low.contains("네이버") || low.contains("naver") || low.contains("인터넷")
+                || low.contains("웹");
+        if (learn && (search || webPlace)) {
+            return true;
+        }
+        if (learn && (low.contains("스스로") || low.contains("혼자") || low.contains("알아서"))) {
+            return true;
+        }
+        return webPlace && search
+                && (low.contains("없니") || low.contains("없어") || low.contains("못하")
+                || low.contains("못 해") || low.contains("못해") || low.contains("안 되")
+                || low.contains("안되"));
     }
 
     /** "기억에서 m-123-4 지워줘" → "m-123-4" */

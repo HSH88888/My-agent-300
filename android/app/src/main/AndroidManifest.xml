@@ -3,6 +3,12 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- [스스로 성장] 24시간 포그라운드 서비스 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 폰 정보 스냅샷(설치 앱 목록)을 사용자가 요청할 때만 수집 -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -41,6 +47,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- [스스로 성장] — 화면을 꺼도 주기마다 네이버 검색 학습 + LoRA 학습을 계속한다. -->
+        <service
+            android:name=".SelfGrowService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
 
         <!-- 외부 앱 연동 진입점: 권한을 가진 앱만 호출 가능 -->
         <activity

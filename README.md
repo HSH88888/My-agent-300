@@ -26,7 +26,7 @@
 ```bash
 # 빌드 & 테스트 (외부 크레이트 0개, 오프라인 빌드 가능)
 cd rust-agent
-cargo test                 # 97개 테스트
+cargo test                 # 112개 테스트
 cargo build --release      # agent-cli + librma300.{so,a}
 
 # 모델 변환 (약 282MB .rma300 생성, torch/safetensors 불필요 — numpy 만 사용)
@@ -173,6 +173,8 @@ rust-agent/target/release/agent-cli learn-html ./data "업비트 수수료" page
 | `profile.json` | 대화에서 배운 에이전트 이름·사용자 호칭·규칙(`agent_name`, `user_callname`, `style_rules[]`, `notes[]`) |
 | `adapter.rmalora` | 순수 러스트 LoRA 출력 어댑터(rank-4 `A`·`B`, 스텝 수·최근 loss). 없으면 본체만으로 동작 |
 | `growth.json` | 첫 실행 시점의 기준치 + 성장 타임라인 |
+| `grow_log.jsonl` | **`[스스로 성장]` 학습 로그** — 언제·무슨 검색어를·어떤 근거로 골랐고·무엇을 기억했고·LoRA 스텝/loss 가 어떻게 변했는지 한 줄씩 |
+| `pending.jsonl` | 아직 답하지 못한 질문(다음 학습 1순위) |
 
 - **검색**: BM25(토큰) + 문자 바이그램 Dice 유사도 혼합. 한국어는 형태소 분석기 없이 음절 바이그램으로
   색인해 조사 변화에 강합니다. **네트워크 없이** 동작.
@@ -350,6 +352,47 @@ ANDROID_NDK_HOME=/path/to/ndk ./build-native.sh
 - 토큰·속도는 실제 모델이 생성한 응답(`used_model:true`)에만 셉니다. 기억 모드의 한 조각 응답을 `1토큰 · 0.0 tok/s` 로 표시하던 오해를 없앴습니다.
 - 메타 줄을 `chat.log` 에 함께 저장해, 앱을 다시 열어 대화 기록을 복원해도 말풍선 아래에 그대로 나타납니다.
 
+### 스스로 성장 24시간 · 꼬리물기 · LoRA 온라인 학습 (v1.0.5)
+
+**1) `[스스로 성장]` 24시간 포그라운드 서비스 (`android/.../SelfGrowService.java`)**
+
+- 대화 탭·성장 탭 위의 `[스스로 성장 ON/OFF]` 토글 → 포그라운드 서비스(`dataSync`)가 주기마다:
+  1) 러스트 엔진에서 **다음 학습 주제**를 받고 → 2) `NaverClient`(HttpURLConnection)로 네이버 검색 HTML 을 받아
+  → 3) 엔진 `self_grow.step` 에 넘겨 **기억 저장 + LoRA 어댑터 온라인 학습**을 한 번에 합니다.
+- 알림바에 현재 상태: `🌱 스스로 성장 중 · 기억 12건 · LoRA 96스텝 (loss 0.412) · 방금: 양자컴퓨터`
+  (알림의 `끄기` 액션으로 바로 중지).
+- 기본 주기 **5분**(설정에서 `3분 / 5분 / 15분 / 30분`), 부분 WakeLock(10분 타임아웃 갱신)으로 화면이 꺼져도 유지.
+- 429·차단·네트워크 오류가 나면 **지수 백오프**(5→10→20→40→**최대 60분**)하고, 성공하면 곧바로 기본 주기로 복귀
+  (`SelfGrowPolicy` — 순수 자바, 단위 테스트). 설정에 **배터리 최적화 해제** 버튼(예외 요청)도 추가.
+- 앱을 다시 열면 마지막 상태(`Prefs.self_grow_status`)와 학습 로그가 그대로 보입니다. 화면은 서비스의 내부 방송
+  (`SELF_GROW_STATE`)으로 상태를 새로 고칩니다.
+
+**2) 주제 고르기 — 미해결 질문 → 꼬리물기 → 기본 씨앗 (`tools::next_self_grow_topic`)**
+
+1. **최근에 답하지 못한 질문**(`pending.jsonl`)이 있으면 그것부터. 지식 질문이 기억에 없고 네이버 학습도 실패하면
+   자동으로 대기 주제로 남습니다.
+2. 없으면 **기억에서 아직 검색하지 않은 연관 낱말**(꼬리물기, `MemoryStore::unseen_keywords`) — 최근 기억 80건의
+   본문에서 조사·서술어·숫자·군더더기를 걷어 내고, 여러 번 나온 낱말 → 긴 낱말 → 최근 순으로 고릅니다.
+   예: `양자컴퓨터`를 배우면 → `큐비트` → `중첩` …
+3. 그래도 없으면 **기본 씨앗 36개**(IT·AI·영어단어·경제·과학·상식)를 아직 안 한 것부터, 다 돌면 순환.
+
+**3) 한 걸음 = 기억 + LoRA 1~2에폭 (`tools::self_grow_step`)**
+
+- `naver_learn::build_entry` 로 HTML 을 정제(빈 글·차단 페이지·중복 제목/주제 제외)해 `knowledge.jsonl` 에 저장하고,
+  **같은 호출에서** `adapter.learn_pair(prompt="<주제>이란 무엇인가?", target=요약)` 를 2에폭 돌려
+  `adapter.rmalora` 를 갱신·저장합니다(본체 가중치는 그대로). 예: `LoRA 16스텝 · loss 8.352 → 8.169 · 저장`.
+- 모든 걸음은 `grow_log.jsonl` 에 `source(pending|chain|seed|manual)`, `status(learned|duplicate|error)`,
+  `new_memories`, `adapter_steps_before/after`, `loss_before/after`, `note` 로 남고, 성장 탭 **`실시간 학습 로그`** 에
+  시간순으로 보입니다(`grow.log` 도구·JNI `nativeGrowLog`).
+- 같은 주제·같은 문서는 `duplicate` 로 기록하고 저장·학습을 건너뜁니다.
+
+**4) 인텐트 — "공부"가 성장 현황으로 새지 않게**
+
+- `"웹에서 검색해서 공부해"` · `"스스로 공부해 봐"` · `"웹에서 검색할 순 없니"` → 새 `Intent::SelfGrow`
+  (주제가 없으면 [스스로 성장] 안내 + 다음 주제, 앱은 서비스를 켭니다).
+- `"네이버에서 양자컴퓨터 공부해"` 처럼 주제가 있으면 그 주제 학습(`Intent::NaverLearn`).
+- `"성장 현황"` · `"얼마나 성장했어"` · `"얼마나 컸어?"` 는 그대로 `Growth`(테스트로 고정, 러스트·자바 같은 규칙).
+
 ### 샘플러 튜닝 · 새 대화 · 지식 질문 라우팅 · 1.5B 뇌 (v1.0.4)
 
 - **샘플러 기본값**: `max_new 200` · `temperature 0.28` · `top_k 20` · `top_p 0.85` ·
@@ -477,10 +520,11 @@ rma_string_free(r);
 
 | 항목 | 결과 |
 |------|------|
-| `cargo test` | **107개 통과** (96 lib + 5 e2e + 6 스트리밍/병렬) — 포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성 + **새 샘플러 기본값·반복 패널티 창** + **지식 질문 라우팅·대화 초기화** + **뇌 프리셋(1.5B/0.5B)** + **조각(mmap) 로드 로짓 동일성** + 프로필 이름/규칙 학습·LoRA 어댑터 |
-| `./gradlew testDebugUnitTest` | **49개 통과** (의도 라우팅·검색어 파싱·**지식 질문 라우팅**, 성장 포맷·어댑터 표시, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
-| `./gradlew assembleDebug` | 성공 (versionCode 5 / 1.0.4) |
-| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,756,941바이트**(versionCode 5 / 1.0.4, dex 에 `새 대화`·`activateExistingBrain` 포함 확인), `apksigner verify --verbose` **v2 서명 통과**(CN=Hwang Sehwan), `lib/arm64-v8a/librma_agent.so`(1,062,320바이트) 포함 |
+| `cargo test` | **112개 통과** (101 lib + 5 e2e + 6 스트리밍/병렬) — 포맷/양자화/토크나이저/BM25/HTTP/서버소켓/성장/주식/C ABI/로짓 교차검증 + 멀티코어·상주 풀 matvec 동일성 + 새 샘플러 기본값·반복 패널티 창 + 지식 질문 라우팅·대화 초기화 + 뇌 프리셋(1.5B/0.5B) + 조각(mmap) 로드 로짓 동일성 + 프로필 이름/규칙 학습·LoRA 어댑터 + **스스로 성장: 인텐트 분기·주제 선정(pending→chain→seed)·LoRA 스텝 증가/중복 미증가·빈 글 거부** |
+| `./gradlew testDebugUnitTest` | **60개 통과** (의도 라우팅·검색어 파싱·지식 질문 라우팅·**스스로 성장 문구 라우팅**, 성장 포맷·어댑터 표시·**실시간 학습 로그**, **주기·백오프·알림 문구**, JSON, 네이버 URL/문자셋, 엔진 폴백, 뇌 전송, 스트림 버퍼 tok/s) |
+| `./gradlew assembleDebug` | 성공 (versionCode 6 / 1.0.5) |
+| `./gradlew assembleRelease` | 성공, `app-release.apk` **1,835,317바이트**(versionCode 6 / 1.0.5, dex 에 `SelfGrowService`·`SelfGrowPolicy`·`createGrowToggle` 포함 확인), `apksigner verify --verbose` **v2 서명 통과**, `lib/arm64-v8a/librma_agent.so`(1,123,456바이트) 포함 |
+| JNI 경계 (호스트 JVM, 1.0.5) | `nativeVersion=1.0.5` · `open/loadModel` · `nativeSelfGrowTopic` · `nativeSelfGrowStep`(**LoRA 16스텝**, loss 8.352→8.169, `adapter.rmalora` 4,736B 저장) · `nativeGrowLog` · `nativeGrowth` · `chat("웹에서 검색해서 공부해")→intent=self_grow` 확인 |
 | 실제 모델 변환 (1.5B) | Qwen2.5-1.5B-Instruct 3,087MB bf16 → **872,627,916바이트** `.rma300` 14조각 (24.6초, 합계 SHA-256 `e61f90fb…216b2121`) |
 | 실제 모델 변환 (0.5B) | Qwen2.5-0.5B-Instruct 988MB bf16 → **281,927,107바이트** `.rma300` 5조각 |
 | 실제 모델 추론 (1.5B, 2코어) | 조각 14개를 합치지 않고(mmap 가상 연속) 바로 추론 — ChatML `안녕` → `안녕하세요! 어떻게 도와드릴까요?` (16토큰 28초), `미라클이라는 단어의 뜻을 아냐?` → 48토큰 47.7초에 한국어 문장 생성 |
@@ -499,4 +543,11 @@ rma_string_free(r);
   릴리스(`v1.0.4` 14조각 / `v1.0.0` 5조각)에서 받으세요.
 - 8GB RAM 이하 기기에서 1.5B 는 토큰당 1초 안팎(2코어 기준)이고, 첫 응답 전 모델 로드에 수 초 걸립니다.
   빠른 응답이 필요하면 설정에서 `0.5B (경량)` 을 고르세요.
+- **`[스스로 성장]` 은 제조사 배터리 최적화에 걸릴 수 있습니다.** 설정의 `배터리 최적화 해제` 를 눌러 예외로 두고,
+  삼성·샤오미 같은 기기에서는 `앱 › 배터리 › 절전 안 함` 도 함께 지정하세요. 알림 권한(Android 13+)이 없으면
+  학습은 계속되지만 상태가 알림바에 보이지 않습니다. 재부팅 후에는 앱을 한 번 열어 토글 상태를 확인해야 합니다.
+- 꼬리물기 주제 추출은 형태소 분석기 없이 **휴리스틱**(조사·서술어·숫자 제거 + 빈도·길이)입니다. 문서가 적을 때는
+  어색한 후보가 날 수 있으므로, 같은 주제가 반복되면 `duplicate` 로 남기고 다음 후보로 넘어갑니다.
+- LoRA 온라인 학습은 1걸음에 2에폭(최대 8토큰×2)으로 가볍게 돌립니다. 큰 모델(1.5B)에서는 걸음당 수 초가 걸리고,
+  모델이 없으면 기억만 쌓고 `모델 없음(기억만 저장)` 으로 기록합니다.
 - 모델 라이선스는 원 모델(Qwen2.5-0.5B-Instruct, Apache-2.0)을 따릅니다.

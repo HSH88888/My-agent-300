@@ -612,14 +612,14 @@ pub struct Learned {
     pub used: String,
 }
 
-/// 이미 받은 HTML로 학습 (안드로이드 HttpURLConnection 경로 포함).
-pub fn learn_from_html(
-    store: &mut MemoryStore,
-    query: &str,
-    url: &str,
-    html: &str,
-    max_facts: usize,
-) -> Result<Learned> {
+/// 이미 받은 HTML로 기억 항목을 만든다(저장은 하지 않는다).
+///
+/// `self_grow_step` 처럼 저장 전에 중복을 확인해야 하는 경로가 같은 추출 파이프라인을 쓴다.
+pub fn build_entry(query: &str, url: &str, html: &str, max_facts: usize) -> Result<Entry> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(Error::Unsupported("학습 주제가 비었습니다".into()));
+    }
     let title = {
         let t = extract_title(html);
         if t.is_empty() {
@@ -634,6 +634,11 @@ pub fn learn_from_html(
             "네이버가 이 네트워크의 자동 검색을 차단했습니다(보안 절차 페이지). \
              휴대폰 네트워크나 다른 회선에서 시도하거나, 검색 결과 HTML을 직접 넘겨 주세요."
                 .into(),
+        ));
+    }
+    if text.trim().chars().count() < 20 {
+        return Err(Error::Format(
+            "페이지에 읽을 내용이 거의 없습니다(빈 글).".into(),
         ));
     }
     let facts = rank_sentences(&text, query, max_facts.max(1));
@@ -652,7 +657,7 @@ pub fn learn_from_html(
             break;
         }
     }
-    let e = Entry {
+    Ok(Entry {
         id: String::new(),
         ts: now_unix(),
         kind: "naver".into(),
@@ -662,8 +667,19 @@ pub fn learn_from_html(
         summary,
         facts,
         tags,
-    };
-    let entry = store.add(e)?;
+    })
+}
+
+/// 이미 받은 HTML로 학습 (안드로이드 HttpURLConnection 경로 포함).
+pub fn learn_from_html(
+    store: &mut MemoryStore,
+    query: &str,
+    url: &str,
+    html: &str,
+    max_facts: usize,
+) -> Result<Learned> {
+    let entry = build_entry(query, url, html, max_facts)?;
+    let entry = store.add(entry)?;
     Ok(Learned {
         entry,
         used: "html".into(),

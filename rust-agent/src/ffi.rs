@@ -840,6 +840,78 @@ pub mod jni {
         })
     }
 
+    /// 다음에 스스로 공부할 주제 — `{"ok":true,"topic":"…","source":"pending|chain|seed"}`
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeSelfGrowTopic(
+        env: JniEnv,
+        _c: JObject,
+        handle: i64,
+    ) -> JString {
+        chat_guard!(env, {
+            match agent(handle)
+                .and_then(|a| a.inner.lock().ok().map(|mut g| g.dispatch("{\"tool\":\"self_grow.topic\"}")))
+            {
+                Some(s) => s,
+                None => err("agent not open"),
+            }
+        })
+    }
+
+    /// 스스로 성장 한 걸음 — 네이버 HTML 을 기억에 저장하고 LoRA 어댑터를 1~2스텝 학습한다.
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeSelfGrowStep(
+        env: JniEnv,
+        _c: JObject,
+        handle: i64,
+        query: JString,
+        url: JString,
+        html: JString,
+        source: JString,
+    ) -> JString {
+        let (q, u, h, s) = (
+            unsafe { get_string(env, query) },
+            unsafe { get_string(env, url) },
+            unsafe { get_string(env, html) },
+            unsafe { get_string(env, source) },
+        );
+        let (Some(q), Some(u), Some(h)) = (q, u, h) else {
+            return unsafe { new_string(env, &err("null arg")) };
+        };
+        let s = s.unwrap_or_else(|| "manual".into());
+        chat_guard!(env, {
+            let req = format!(
+                "{{\"tool\":\"self_grow.step\",\"query\":{},\"url\":{},\"html\":{},\"source\":{}}}",
+                quote(&q),
+                quote(&u),
+                quote(&h),
+                quote(&s)
+            );
+            match agent(handle).and_then(|a| a.inner.lock().ok().map(|mut g| g.dispatch(&req))) {
+                Some(v) => v,
+                None => err("agent not open"),
+            }
+        })
+    }
+
+    /// 실시간 학습 로그(성장 타임라인) — 최신부터 limit 개.
+    #[no_mangle]
+    pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeGrowLog(
+        env: JniEnv,
+        _c: JObject,
+        handle: i64,
+        limit: i32,
+    ) -> JString {
+        let lim = if limit <= 0 { 20 } else { limit };
+        chat_guard!(env, {
+            match agent(handle)
+                .and_then(|a| a.inner.lock().ok().map(|mut g| g.dispatch(&format!("{{\"tool\":\"grow.log\",\"limit\":{lim}}}"))))
+            {
+                Some(s) => s,
+                None => err("agent not open"),
+            }
+        })
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_com_hsh_myagent300_AgentEngine_nativeMemoryList(
         env: JniEnv,

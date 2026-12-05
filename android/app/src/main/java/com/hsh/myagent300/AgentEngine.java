@@ -131,6 +131,29 @@ public final class AgentEngine {
         return handle == 0 ? null : nativeGrowth(handle);
     }
 
+    /**
+     * 다음에 스스로 공부할 주제.
+     *
+     * @return {"ok":true,"topic":"…","source":"pending|chain|seed|seed-cycle"} 또는 null
+     */
+    public synchronized String selfGrowTopic() {
+        return handle == 0 ? null : nativeSelfGrowTopic(handle);
+    }
+
+    /**
+     * 스스로 성장 한 걸음 — 네이버 HTML 을 기억에 저장하고 LoRA 어댑터를 1~2스텝 학습한다.
+     *
+     * @return {"ok":true,"status":"learned|duplicate","new_memories":1,"adapter_steps":N,…} 또는 null
+     */
+    public synchronized String selfGrowStep(String query, String url, String html, String source) {
+        return handle == 0 ? null : nativeSelfGrowStep(handle, query, url, html, source);
+    }
+
+    /** 실시간 학습 로그(성장 타임라인) — 최신부터 limit 개. */
+    public synchronized String growLog(int limit) {
+        return handle == 0 ? null : nativeGrowLog(handle, limit);
+    }
+
     public synchronized String memoryList(int limit) {
         return handle == 0 ? null : nativeMemoryList(handle, limit);
     }
@@ -208,6 +231,13 @@ public final class AgentEngine {
     private static native String nativeResetHistory(long handle);
 
     private static native String nativeGrowth(long handle);
+
+    private static native String nativeSelfGrowTopic(long handle);
+
+    private static native String nativeSelfGrowStep(long handle, String query, String url, String html,
+                                                    String source);
+
+    private static native String nativeGrowLog(long handle, int limit);
 
     private static native String nativeMemoryList(long handle, int limit);
 
